@@ -1,0 +1,18 @@
+{
+  "name": "AI Live Translator — Dịch & Lồng Tiếng Phim",
+  "short_name": "AI Dịch Phim",
+  "description": "Dịch AI, Phụ đề nổi Picture-in-Picture & Lồng tiếng phim trực tiếp trên Android và iPhone",
+  "start_url": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#000000",
+  "theme_color": "#000000",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
