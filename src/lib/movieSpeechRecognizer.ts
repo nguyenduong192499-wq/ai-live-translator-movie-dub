@@ -382,7 +382,19 @@ export class MovieSpeechRecognizer {
     };
 
     recorder.onstop = () => {
-      const hadSpeech = this.speechDetectedInChunk || this.peakRmsInChunk > 0.008;
+      // CRITICAL FOR iOS BACKGROUND PiP:
+      // When Safari is in background behind YouTube, iOS often suspends AudioContext
+      // (causing RMS to read 0 even while MediaRecorder is actively recording mic audio!).
+      // Always bypass the local RMS gate when hidden or AudioContext isn't running.
+      const audioMeterSuspended =
+        (typeof document !== 'undefined' && document.visibilityState === 'hidden') ||
+        !this.audioCtx ||
+        this.audioCtx.state !== 'running';
+
+      const hadSpeech =
+        audioMeterSuspended ||
+        this.speechDetectedInChunk ||
+        this.peakRmsInChunk > 0.008;
       const chunks = [...this.recordedChunks];
       const wasEcho = this.isPausedForEcho;
 
@@ -415,12 +427,12 @@ export class MovieSpeechRecognizer {
       LANGUAGES.find((l) => l.code === this.config.sourceLang)?.whisperCode ??
       this.config.sourceLang.split('-')[0];
 
-    const ext = blob.type.includes('mp4') || blob.type.includes('m4a') ? 'm4a' : 'webm';
+    const ext = blob.type.includes('mp4') || blob.type.includes('m4a') ? 'mp4' : 'webm';
     const formData = new FormData();
     formData.append('file', blob, `movie-clip.${ext}`);
     formData.append('model', model);
     formData.append('language', whisperLang);
-    formData.append('response_format', 'json');
+    formData.append('response_format', 'verbose_json');
     formData.append('temperature', '0');
 
     try {
@@ -439,12 +451,22 @@ export class MovieSpeechRecognizer {
         }
         return;
       }
-      const data = (await res.json()) as { text?: string };
+      const data = (await res.json()) as {
+        text?: string;
+        segments?: Array<{ no_speech_prob?: number; avg_logprob?: number }>;
+      };
+
+      // Filter pure-silence hallucinations using Whisper's own no_speech_prob
+      const segs = data.segments ?? [];
+      if (segs.length > 0 && segs.every((s) => (s.no_speech_prob ?? 0) > 0.78)) {
+        return;
+      }
+
       const text = (data.text || '').trim();
       if (
         text &&
         text.length >= 2 &&
-        !/^(thank you\.?|thanks for watching\.?|subtitles by|you\.?|谢谢观看|感谢观看|字幕由|请不吝点赞)$/i.test(
+        !/^(thank you\.?|thanks for watching\.?|subtitles by|you\.?|谢谢观看|感谢观看|字幕由|请不吝点赞|谢谢大家)$/i.test(
           text
         )
       ) {
