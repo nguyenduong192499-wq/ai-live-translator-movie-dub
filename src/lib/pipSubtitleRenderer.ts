@@ -20,7 +20,7 @@ interface WebKitVideoElement extends HTMLVideoElement {
 }
 
 const CANVAS_WIDTH = 860;
-const CANVAS_HEIGHT = 280;
+const CANVAS_HEIGHT = 320;
 const RENDER_INTERVAL_MS = 100;
 
 /**
@@ -343,7 +343,7 @@ export class PipSubtitleRenderer {
       subTopY = 104;
     }
 
-    const mainFontPx = fontSize === 'lg' ? 42 : fontSize === 'sm' ? 30 : 36;
+    const mainFontPx = fontSize === 'lg' ? 44 : fontSize === 'sm' ? 32 : 38;
     const lineHeight = Math.round(mainFontPx * 1.28);
     ctx.font = `700 ${mainFontPx}px system-ui, -apple-system, sans-serif`;
     ctx.textAlign = 'center';
@@ -351,8 +351,13 @@ export class PipSubtitleRenderer {
 
     const displayText = translated.trim() || 'Đang lắng nghe thoại từ phim...';
     const lines = this.wrapText(displayText, maxTextWidth, showOriginal && original.trim() ? 3 : 4);
+    const bottomSafePadding = 46; // Keep subtitles clear of iOS PiP scrub bar
     const startY =
-      subTopY + Math.max(0, Math.floor((CANVAS_HEIGHT - subTopY - 18 - lines.length * lineHeight) / 2));
+      subTopY +
+      Math.max(
+        0,
+        Math.floor((CANVAS_HEIGHT - subTopY - bottomSafePadding - lines.length * lineHeight) / 2)
+      );
 
     for (let i = 0; i < lines.length; i++) {
       const y = startY + i * lineHeight;

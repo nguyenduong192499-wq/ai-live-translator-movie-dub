@@ -31,7 +31,13 @@ type VideoWithCaptureStream = HTMLVideoElement & {
   mozCaptureStream?: () => MediaStream;
 };
 
-export function MovieDubTab({ credentials }: { credentials: ProviderCredentials }) {
+export function MovieDubTab({
+  credentials,
+  onSaveGroqKey,
+}: {
+  credentials: ProviderCredentials;
+  onSaveGroqKey?: (key: string) => void;
+}) {
   const {
     settings,
     status,
@@ -57,6 +63,7 @@ export function MovieDubTab({ credentials }: { credentials: ProviderCredentials 
   const [cinemaFullscreen, setCinemaFullscreen] = useState(false);
   const [localVideoUrl, setLocalVideoUrl] = useState<string | null>(null);
   const [localVideoName, setLocalVideoName] = useState('');
+  const [quickGroqInput, setQuickGroqInput] = useState('');
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
 
   useEffect(() => {
@@ -296,7 +303,7 @@ export function MovieDubTab({ credentials }: { credentials: ProviderCredentials 
           <canvas
             ref={previewCanvasRef}
             width={860}
-            height={280}
+            height={320}
             className="block w-full h-auto"
           />
         </div>
@@ -595,6 +602,55 @@ export function MovieDubTab({ credentials }: { credentials: ProviderCredentials 
               </label>
             )}
           </div>
+        </div>
+      )}
+
+      {/* iPhone Background YouTube Dubbing Quick Setup */}
+      {!credentials.groqApiKey ? (
+        <div className="space-y-2.5 rounded-2xl border border-amber-500/35 bg-amber-500/10 p-3.5 text-xs">
+          <div className="font-bold text-amber-300">
+            ⚡ Bật dịch chạy nền đè lên YouTube trên iPhone (Miễn phí)
+          </div>
+          <p className="text-zinc-300 leading-relaxed">
+            iPhone chặn Web Speech khi thoát Safari sang app YouTube. Hãy lấy{' '}
+            <a
+              href="https://console.groq.com/keys"
+              target="_blank"
+              rel="noreferrer"
+              className="font-bold text-amber-300 underline"
+            >
+              Groq API Key miễn phí
+            </a>{' '}
+            rồi dán vào đây — app sẽ tự bật <strong>Groq Whisper</strong> thu trọn tiếng loa YouTube chạy nền!
+          </p>
+          {onSaveGroqKey && (
+            <div className="flex gap-2">
+              <input
+                type="password"
+                value={quickGroqInput}
+                onChange={(e) => setQuickGroqInput(e.target.value)}
+                placeholder="Dán gsk_... vào đây"
+                className="flex-1 rounded-xl border border-amber-500/40 bg-black/80 px-3 py-2 text-xs text-white placeholder-zinc-500 outline-none focus:border-amber-400"
+              />
+              <button
+                type="button"
+                disabled={!quickGroqInput.trim()}
+                onClick={() => {
+                  onSaveGroqKey(quickGroqInput.trim());
+                  setQuickGroqInput('');
+                }}
+                className="shrink-0 rounded-xl bg-amber-400 px-3.5 py-2 text-xs font-extrabold text-black disabled:opacity-40"
+              >
+                Bật ngay
+              </button>
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="flex items-center justify-between rounded-2xl border border-emerald-500/35 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-300">
+          <span className="font-semibold">
+            ✓ Đã bật Groq Whisper (Chạy nền đè lên YouTube iPhone sẵn sàng!)
+          </span>
         </div>
       )}
 

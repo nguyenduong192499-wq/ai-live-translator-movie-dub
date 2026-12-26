@@ -5,6 +5,7 @@ export interface SpeechRecognizerCallbacks {
   onFinal: (text: string) => void;
   onAudioLevel?: (level: number) => void;
   onError?: (message: string) => void;
+  onStatusHint?: (hint: string | null) => void;
   onListeningChange?: (listening: boolean) => void;
 }
 
@@ -38,6 +39,28 @@ interface SpeechRecognitionLike {
 
 type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
 
+export function isIosDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return (
+    /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+  );
+}
+
+/**
+ * Dual Speech-to-Text recognizer tuned for iPhone (iOS Safari) & Android Chrome:
+ *
+ * 1. Web Speech API:
+ *    - NEVER opens a concurrent getUserMedia() stream (which starves webkitSpeechRecognition on iOS).
+ *    - Detects when iOS Safari moves to background (e.g. user switched to YouTube app) where iOS
+ *      suspends Web Speech, and emits a clear actionable hint to use free Groq Whisper instead.
+ *
+ * 2. Groq / OpenAI Whisper Chunked VAD (Recommended for iPhone background PiP over YouTube!):
+ *    - Uses getUserMedia with echoCancellation: false & noiseSuppression: false so iOS does NOT
+ *      erase the phone's own YouTube/Netflix speaker audio!
+ *    - Stays alive in background on iPhone while PiP is active (orange mic indicator in Dynamic Island).
+ *    - Sensitive VAD threshold + 3.2s segment window for crisp low-latency movie dialogue.
+ */
 export class MovieSpeechRecognizer {
   private callbacks: SpeechRecognizerCallbacks;
   private config: SpeechRecognizerConfig;
@@ -45,12 +68,16 @@ export class MovieSpeechRecognizer {
   private isRunning = false;
   private isPausedForEcho = false;
 
+  // Web Speech state
   private recognition: SpeechRecognitionLike | null = null;
   private restartTimer: ReturnType<typeof setTimeout> | null = null;
   private silenceCommitTimer: ReturnType<typeof setTimeout> | null = null;
+  private iosBgWarnTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingInterim = '';
   private lastCommittedText = '';
+  private lastSpeechResultAt = 0;
 
+  // Whisper MediaRecorder VAD state
   private mediaStream: MediaStream | null = null;
   private ownsMediaStream = false;
   private audioCtx: AudioContext | null = null;
@@ -59,8 +86,10 @@ export class MovieSpeechRecognizer {
   private recorder: MediaRecorder | null = null;
   private recordedChunks: Blob[] = [];
   private speechDetectedInChunk = false;
+  private peakRmsInChunk = 0;
   private silenceFrames = 0;
   private chunkStartedAt = 0;
+  private isWhisperActive = false;
 
   constructor(config: SpeechRecognizerConfig, callbacks: SpeechRecognizerCallbacks) {
     this.config = { ...config };
@@ -88,16 +117,25 @@ export class MovieSpeechRecognizer {
     this.isPausedForEcho = false;
     this.lastCommittedText = '';
     this.pendingInterim = '';
+    this.lastSpeechResultAt = Date.now();
+    this.callbacks.onStatusHint?.(null);
 
     const useWhisper =
       (this.config.engine === 'groq-whisper' && Boolean(this.config.groqApiKey?.trim())) ||
       (this.config.engine === 'openai-whisper' && Boolean(this.config.openaiApiKey?.trim())) ||
       Boolean(this.config.externalStream);
 
+    this.isWhisperActive = useWhisper;
+
     try {
       if (useWhisper) {
         await this.startWhisperMode();
       } else {
+        if (this.config.engine === 'groq-whisper' && !this.config.groqApiKey?.trim()) {
+          this.callbacks.onError?.(
+            'Chưa có Groq API Key. Đang tạm chạy Web Speech (nhập Groq Key miễn phí trong Cài Đặt để dịch chạy nền trên YouTube iPhone).'
+          );
+        }
         await this.startWebSpeechMode();
       }
       this.callbacks.onListeningChange?.(true);
@@ -108,7 +146,7 @@ export class MovieSpeechRecognizer {
       this.callbacks.onError?.(
         err instanceof Error
           ? err.message
-          : 'Không thể mở Micro. Hãy kiểm tra quyền Micro trong trình duyệt.'
+          : 'Không thể mở Micro. Hãy cấp quyền Micro trong cài đặt trình duyệt.'
       );
       return false;
     }
@@ -116,7 +154,13 @@ export class MovieSpeechRecognizer {
 
   public stop(): void {
     this.isRunning = false;
+    this.isWhisperActive = false;
     this.clearSilenceCommitTimer();
+    this.clearIosBgWarnTimer();
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.handleVisibilityChange);
+    }
+
     if (this.restartTimer) {
       clearTimeout(this.restartTimer);
       this.restartTimer = null;
@@ -136,9 +180,36 @@ export class MovieSpeechRecognizer {
 
     this.stopWhisperResources();
     this.callbacks.onAudioLevel?.(0);
+    this.callbacks.onStatusHint?.(null);
     this.callbacks.onListeningChange?.(false);
   }
 
+  private handleVisibilityChange = (): void => {
+    if (!this.isRunning || this.isWhisperActive) return;
+    if (document.visibilityState === 'hidden' && isIosDevice()) {
+      const hiddenAt = Date.now();
+      this.clearIosBgWarnTimer();
+      this.iosBgWarnTimer = setTimeout(() => {
+        if (
+          this.isRunning &&
+          !this.isWhisperActive &&
+          document.visibilityState === 'hidden' &&
+          this.lastSpeechResultAt < hiddenAt
+        ) {
+          this.callbacks.onStatusHint?.(
+            'iPhone chặn Web Speech chạy nền! Quay lại app dán Groq Key miễn phí (Cài Đặt) để dịch đè lên YouTube.'
+          );
+        }
+      }, 4500);
+    } else {
+      this.clearIosBgWarnTimer();
+      this.callbacks.onStatusHint?.(null);
+    }
+  };
+
+  // ---------------------------------------------------------------------------
+  // Mode 1: Web Speech API (NO concurrent getUserMedia so iOS mic never conflicts!)
+  // ---------------------------------------------------------------------------
   private async startWebSpeechMode(): Promise<void> {
     const win = window as unknown as {
       SpeechRecognition?: SpeechRecognitionCtor;
@@ -147,11 +218,14 @@ export class MovieSpeechRecognizer {
     const Ctor = win.SpeechRecognition || win.webkitSpeechRecognition;
     if (!Ctor) {
       throw new Error(
-        'Trình duyệt không hỗ trợ Web Speech API. Vào Cài đặt nhập Groq/OpenAI Key để dùng Whisper STT.'
+        'Trình duyệt không hỗ trợ Web Speech API. Vào Cài đặt nhập Groq Key miễn phí để dùng Whisper STT.'
       );
     }
 
-    void this.tryStartMicMeter();
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this.handleVisibilityChange);
+    }
+
     this.spawnWebSpeechRecognition(Ctor);
   }
 
@@ -159,12 +233,16 @@ export class MovieSpeechRecognizer {
     if (!this.isRunning) return;
     const rec = new Ctor();
     rec.lang = this.config.sourceLang;
-    rec.continuous = true;
+    rec.continuous = !isIosDevice(); // iOS Safari handles single-utterance restart more reliably
     rec.interimResults = true;
     rec.maxAlternatives = 1;
 
     rec.onresult = (event) => {
       if (!this.isRunning || this.isPausedForEcho) return;
+      this.lastSpeechResultAt = Date.now();
+      this.callbacks.onStatusHint?.(null);
+      this.callbacks.onAudioLevel?.(0.65);
+
       let interim = '';
       let finalChunk = '';
 
@@ -184,7 +262,7 @@ export class MovieSpeechRecognizer {
         this.callbacks.onInterim(this.pendingInterim);
         this.clearSilenceCommitTimer();
         this.silenceCommitTimer = setTimeout(() => {
-          if (this.isRunning && !this.isPausedForEcho && this.pendingInterim.length >= 4) {
+          if (this.isRunning && !this.isPausedForEcho && this.pendingInterim.length >= 2) {
             const commit = this.pendingInterim;
             this.pendingInterim = '';
             this.emitFinalDeduplicated(commit);
@@ -196,13 +274,22 @@ export class MovieSpeechRecognizer {
     rec.onerror = (event) => {
       if (!this.isRunning) return;
       if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
-        this.callbacks.onError?.('Quyền Micro bị từ chối. Hãy cho phép Micro trong cài đặt trình duyệt.');
+        this.callbacks.onError?.('Quyền Micro bị từ chối. Hãy cho phép Micro trong cài đặt Safari/Chrome.');
         this.stop();
+      } else if (event.error === 'audio-capture') {
+        this.callbacks.onError?.('Không thể thu âm từ Micro. Hãy kiểm tra xem có app khác đang chiếm Micro không.');
       }
     };
 
     rec.onend = () => {
       if (!this.isRunning) return;
+      this.callbacks.onAudioLevel?.(0.12);
+      // Flush any leftover interim on iOS end event
+      if (!this.isPausedForEcho && this.pendingInterim.trim().length >= 2) {
+        const commit = this.pendingInterim.trim();
+        this.pendingInterim = '';
+        this.emitFinalDeduplicated(commit);
+      }
       this.restartTimer = setTimeout(() => {
         if (!this.isRunning) return;
         try {
@@ -210,7 +297,7 @@ export class MovieSpeechRecognizer {
         } catch {
           this.spawnWebSpeechRecognition(Ctor);
         }
-      }, 280);
+      }, 220);
     };
 
     this.recognition = rec;
@@ -225,20 +312,30 @@ export class MovieSpeechRecognizer {
     if (norm === prevNorm) return;
 
     let delta = clean;
-    if (prevNorm && norm.startsWith(prevNorm) && clean.length > this.lastCommittedText.length + 2) {
+    if (prevNorm && norm.startsWith(prevNorm) && clean.length > this.lastCommittedText.length + 1) {
       delta = clean.slice(this.lastCommittedText.length).trim();
     }
     this.lastCommittedText = clean;
     if (delta) this.callbacks.onFinal(delta);
   }
 
+  // ---------------------------------------------------------------------------
+  // Mode 2: Groq / OpenAI Whisper Chunked VAD (Works in iOS Background PiP!)
+  // ---------------------------------------------------------------------------
   private async startWhisperMode(): Promise<void> {
     if (this.config.externalStream) {
       this.mediaStream = this.config.externalStream;
       this.ownsMediaStream = false;
     } else {
+      // CRITICAL FOR PHONE MOVIE DUBBING:
+      // Disable echoCancellation & noiseSuppression so iOS/Android does NOT erase
+      // YouTube/Netflix speaker audio playing from the same device!
       this.mediaStream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        audio: {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: true,
+        },
       });
       this.ownsMediaStream = true;
     }
@@ -249,11 +346,25 @@ export class MovieSpeechRecognizer {
 
   private startNextWhisperSegment(): void {
     if (!this.isRunning || !this.mediaStream) return;
-    const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
-      ? 'audio/webm;codecs=opus'
-      : MediaRecorder.isTypeSupported('audio/mp4')
-        ? 'audio/mp4'
-        : '';
+
+    const mimeCandidates = [
+      'audio/mp4',
+      'audio/mp4;codecs=mp4a.40.2',
+      'audio/webm;codecs=opus',
+      'audio/webm',
+    ];
+    // Prefer audio/mp4 on iOS Safari, webm/opus on Android/Chrome
+    const ordered = isIosDevice()
+      ? mimeCandidates
+      : ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'];
+
+    const mimeType = ordered.find((m) => {
+      try {
+        return typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(m);
+      } catch {
+        return false;
+      }
+    }) || '';
 
     const recorder = mimeType
       ? new MediaRecorder(this.mediaStream, { mimeType })
@@ -262,6 +373,7 @@ export class MovieSpeechRecognizer {
     this.recorder = recorder;
     this.recordedChunks = [];
     this.speechDetectedInChunk = false;
+    this.peakRmsInChunk = 0;
     this.silenceFrames = 0;
     this.chunkStartedAt = Date.now();
 
@@ -270,15 +382,20 @@ export class MovieSpeechRecognizer {
     };
 
     recorder.onstop = () => {
-      const hadSpeech = this.speechDetectedInChunk;
+      const hadSpeech = this.speechDetectedInChunk || this.peakRmsInChunk > 0.008;
       const chunks = [...this.recordedChunks];
       const wasEcho = this.isPausedForEcho;
 
-      if (this.isRunning) this.startNextWhisperSegment();
+      if (this.isRunning) {
+        this.startNextWhisperSegment();
+      }
 
       if (hadSpeech && !wasEcho && chunks.length > 0) {
-        const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
-        if (blob.size > 2000) void this.transcribeWhisperBlob(blob);
+        const type = recorder.mimeType || mimeType || 'audio/mp4';
+        const blob = new Blob(chunks, { type });
+        if (blob.size > 1200) {
+          void this.transcribeWhisperBlob(blob);
+        }
       }
     };
 
@@ -298,9 +415,9 @@ export class MovieSpeechRecognizer {
       LANGUAGES.find((l) => l.code === this.config.sourceLang)?.whisperCode ??
       this.config.sourceLang.split('-')[0];
 
-    const ext = blob.type.includes('mp4') ? 'm4a' : 'webm';
+    const ext = blob.type.includes('mp4') || blob.type.includes('m4a') ? 'm4a' : 'webm';
     const formData = new FormData();
-    formData.append('file', blob, `clip.${ext}`);
+    formData.append('file', blob, `movie-clip.${ext}`);
     formData.append('model', model);
     formData.append('language', whisperLang);
     formData.append('response_format', 'json');
@@ -312,36 +429,31 @@ export class MovieSpeechRecognizer {
         headers: { Authorization: `Bearer ${apiKey}` },
         body: formData,
       });
-      if (!res.ok) return;
+      if (!res.ok) {
+        if (res.status === 401) {
+          this.callbacks.onError?.(
+            `${isGroq ? 'Groq' : 'OpenAI'} API Key không hợp lệ (401). Hãy kiểm tra lại trong Cài Đặt.`
+          );
+        } else if (res.status === 429) {
+          this.callbacks.onStatusHint?.('Đang quá tải tốc độ API, tự thử lại câu tiếp theo...');
+        }
+        return;
+      }
       const data = (await res.json()) as { text?: string };
       const text = (data.text || '').trim();
       if (
         text &&
         text.length >= 2 &&
-        !/^(thank you\.?|thanks for watching\.?|subtitles by|you\.?)$/i.test(text)
+        !/^(thank you\.?|thanks for watching\.?|subtitles by|you\.?|谢谢观看|感谢观看|字幕由|请不吝点赞)$/i.test(
+          text
+        )
       ) {
+        this.lastSpeechResultAt = Date.now();
+        this.callbacks.onStatusHint?.(null);
         this.callbacks.onFinal(text);
       }
     } catch {
-      // Ignore transient errors
-    }
-  }
-
-  private async tryStartMicMeter(): Promise<void> {
-    try {
-      if (!navigator.mediaDevices?.getUserMedia) return;
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-      });
-      if (!this.isRunning) {
-        stream.getTracks().forEach((t) => t.stop());
-        return;
-      }
-      this.mediaStream = stream;
-      this.ownsMediaStream = true;
-      this.setupAudioAnalyser(stream);
-    } catch {
-      // Optional meter
+      // Ignore transient network drops
     }
   }
 
@@ -363,28 +475,36 @@ export class MovieSpeechRecognizer {
     const data = new Uint8Array(analyser.fftSize);
     this.meterTimer = setInterval(() => {
       if (!this.analyser || !this.isRunning) return;
+      if (this.audioCtx && this.audioCtx.state === 'suspended') {
+        this.audioCtx.resume().catch(() => undefined);
+      }
       this.analyser.getByteTimeDomainData(data);
+
       let sumSq = 0;
       for (let i = 0; i < data.length; i++) {
         const v = (data[i] - 128) / 128;
         sumSq += v * v;
       }
       const rms = Math.sqrt(sumSq / data.length);
-      this.callbacks.onAudioLevel?.(this.isPausedForEcho ? 0 : Math.min(1, rms * 5.5));
+      if (rms > this.peakRmsInChunk) this.peakRmsInChunk = rms;
+
+      this.callbacks.onAudioLevel?.(this.isPausedForEcho ? 0 : Math.min(1, rms * 8));
 
       if (this.recorder && this.recorder.state === 'recording') {
         const elapsed = Date.now() - this.chunkStartedAt;
-        if (!this.isPausedForEcho && rms > 0.025) {
+        // Sensitive threshold (0.01) so phone speaker audio is always detected
+        if (!this.isPausedForEcho && rms > 0.01) {
           this.speechDetectedInChunk = true;
           this.silenceFrames = 0;
         } else {
           this.silenceFrames++;
         }
 
-        if (
-          (this.speechDetectedInChunk && this.silenceFrames >= 8 && elapsed >= 1400) ||
-          elapsed >= 4500
-        ) {
+        const shouldCut =
+          (this.speechDetectedInChunk && this.silenceFrames >= 6 && elapsed >= 1200) ||
+          elapsed >= 3400;
+
+        if (shouldCut) {
           try {
             this.recorder.stop();
           } catch {
@@ -425,6 +545,13 @@ export class MovieSpeechRecognizer {
     if (this.silenceCommitTimer) {
       clearTimeout(this.silenceCommitTimer);
       this.silenceCommitTimer = null;
+    }
+  }
+
+  private clearIosBgWarnTimer(): void {
+    if (this.iosBgWarnTimer) {
+      clearTimeout(this.iosBgWarnTimer);
+      this.iosBgWarnTimer = null;
     }
   }
 }

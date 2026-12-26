@@ -1,4 +1,4 @@
-const CACHE_NAME = 'ai-movie-dub-pwa-v1';
+const CACHE_NAME = 'ai-movie-dub-pwa-v2';
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();

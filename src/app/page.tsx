@@ -111,7 +111,14 @@ export default function HomePage() {
 
       {/* Main Content */}
       <main className="mx-auto max-w-xl px-4 pt-4">
-        {activeTab === 'movie' && <MovieDubTab credentials={credentials} />}
+        {activeTab === 'movie' && (
+          <MovieDubTab
+            credentials={credentials}
+            onSaveGroqKey={(key) =>
+              handleChangeCredentials({ ...credentials, groqApiKey: key.trim() })
+            }
+          />
+        )}
         {activeTab === 'translate' && (
           <TextTranslateTab
             credentials={credentials}

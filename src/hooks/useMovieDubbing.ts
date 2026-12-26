@@ -200,15 +200,22 @@ export function useMovieDubbing(credentials: ProviderCredentials) {
     };
   }, []);
 
-  // Sync credentials updates
+  // Sync credentials updates & auto-enable Groq Whisper when Groq key is added
   useEffect(() => {
     if (!hydrated) return;
     dubbingEngineRef.current?.updateSettings(settingsRef.current, credentials.openaiApiKey);
-    recognizerRef.current?.updateConfig({
-      groqApiKey: credentials.groqApiKey,
-      openaiApiKey: credentials.openaiApiKey,
-    });
-  }, [credentials, hydrated]);
+    if (credentials.groqApiKey.trim() && settingsRef.current.sttEngine === 'web-speech') {
+      updateSettings({
+        sttEngine: 'groq-whisper',
+        provider: settingsRef.current.provider === 'free-auto' ? 'groq' : settingsRef.current.provider,
+      });
+    } else {
+      recognizerRef.current?.updateConfig({
+        groqApiKey: credentials.groqApiKey,
+        openaiApiKey: credentials.openaiApiKey,
+      });
+    }
+  }, [credentials, hydrated, updateSettings]);
 
   const pipVideoRef = useCallback((node: HTMLVideoElement | null) => {
     pipVideoNodeRef.current = node;
@@ -362,6 +369,12 @@ export function useMovieDubbing(credentials: ProviderCredentials) {
           onAudioLevel: (audioLevel) => {
             setStatus((prev) => ({ ...prev, audioLevel }));
             pipRendererRef.current?.update({ audioLevel });
+          },
+          onStatusHint: (hint) => {
+            if (hint) {
+              setStatus((prev) => ({ ...prev, error: hint }));
+              pipRendererRef.current?.update({ translated: hint });
+            }
           },
           onListeningChange: (isListening) => {
             setStatus((prev) => ({ ...prev, isListening }));

@@ -1,4 +1,4 @@
-import type { MovieDubSettings } from '@/types/translator';
+import { LANGUAGES, type MovieDubSettings } from '@/types/translator';
 
 interface DubbingQueueItem {
   id: string;
@@ -17,13 +17,17 @@ const MAX_QUEUE_SIZE = 2;
 const STALE_LINE_MS = 6500;
 const ECHO_TAIL_COOLDOWN_MS = 350;
 
+// Tiny 44-byte silent WAV used to unlock HTMLAudioElement inside iOS user tap
+const SILENT_WAV_DATA_URI =
+  'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
+
 export class MovieDubbingEngine {
   private queue: DubbingQueueItem[] = [];
   private isSpeaking = false;
   private lastSpokenNormalized = '';
   private lastSpokeEndedAt = 0;
-  private activeAudio: HTMLAudioElement | null = null;
-  private activeAudioUrl: string | null = null;
+  private reusableAudio: HTMLAudioElement | null = null;
+  private activeObjectUrl: string | null = null;
   private tailTimer: ReturnType<typeof setTimeout> | null = null;
   private iosKeepAliveTimer: ReturnType<typeof setInterval> | null = null;
   private duckedVideo: HTMLVideoElement | null = null;
@@ -55,16 +59,38 @@ export class MovieDubbingEngine {
     }
   }
 
+  /**
+   * Unlocks BOTH HTMLAudioElement and speechSynthesis inside a direct user tap.
+   * Reusing the same unlocked HTMLAudioElement lets iOS Safari continue speaking
+   * Vietnamese dubbing in the background while PiP floats over YouTube!
+   */
   public unlockOnUserGesture(): void {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    if (typeof window === 'undefined') return;
+
     try {
-      window.speechSynthesis.cancel();
-      const primer = new SpeechSynthesisUtterance(' ');
-      primer.volume = 0;
-      primer.rate = 10;
-      window.speechSynthesis.speak(primer);
+      if (!this.reusableAudio) {
+        const audio = new Audio();
+        audio.setAttribute('playsinline', '');
+        audio.setAttribute('webkit-playsinline', '');
+        this.reusableAudio = audio;
+      }
+      this.reusableAudio.src = SILENT_WAV_DATA_URI;
+      this.reusableAudio.volume = 0.01;
+      void this.reusableAudio.play().catch(() => undefined);
     } catch {
       // Ignore
+    }
+
+    if ('speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.cancel();
+        const primer = new SpeechSynthesisUtterance(' ');
+        primer.volume = 0;
+        primer.rate = 10;
+        window.speechSynthesis.speak(primer);
+      } catch {
+        // Ignore
+      }
     }
   }
 
@@ -151,6 +177,14 @@ export class MovieDubbingEngine {
     try {
       if (this.settings.useOpenAiTts && this.openAiApiKey) {
         await this.speakWithOpenAiTts(next.text, rate);
+      } else if (!this.settings.voiceURI && next.text.length <= 180) {
+        // Primary: background-safe natural HTMLAudio TTS (works in iOS PiP background!)
+        // Falls back instantly to device speechSynthesis if offline or blocked.
+        try {
+          await this.speakWithFreeAudioTts(next.text, next.lang, rate);
+        } catch {
+          await this.speakWithWebSpeech(next.text, next.lang, rate);
+        }
       } else {
         await this.speakWithWebSpeech(next.text, next.lang, rate);
       }
@@ -181,6 +215,101 @@ export class MovieDubbingEngine {
     if (text.length > 75) rate += 0.12;
     else if (text.length > 45) rate += 0.06;
     return Math.min(1.65, Math.max(0.75, Number(rate.toFixed(2))));
+  }
+
+  private speakWithFreeAudioTts(
+    text: string,
+    lang: string,
+    rate: number
+  ): Promise<void> {
+    const tl =
+      LANGUAGES.find((l) => l.code === lang)?.gtCode ?? lang.split('-')[0];
+    const url = `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=${encodeURIComponent(
+      tl
+    )}&q=${encodeURIComponent(text)}`;
+    return this.playAudioUrl(url, rate, false);
+  }
+
+  private async speakWithOpenAiTts(text: string, rate: number): Promise<void> {
+    const res = await fetch('https://api.openai.com/v1/audio/speech', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${this.openAiApiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: 'tts-1',
+        voice: this.settings.openAiVoice || 'nova',
+        input: text,
+        speed: Math.min(2.0, Math.max(0.5, rate)),
+        response_format: 'mp3',
+      }),
+    });
+    if (!res.ok) throw new Error(`OpenAI TTS HTTP ${res.status}`);
+
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    await this.playAudioUrl(url, 1.0, true);
+  }
+
+  private playAudioUrl(
+    url: string,
+    playbackRate: number,
+    isObjectUrl: boolean
+  ): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      if (!this.reusableAudio) {
+        const a = new Audio();
+        a.setAttribute('playsinline', '');
+        a.setAttribute('webkit-playsinline', '');
+        this.reusableAudio = a;
+      }
+
+      this.revokeActiveObjectUrl();
+      if (isObjectUrl) this.activeObjectUrl = url;
+
+      const audio = this.reusableAudio;
+      audio.pause();
+      audio.src = url;
+      audio.volume = this.settings.dubVolume;
+      audio.playbackRate = Math.min(2.0, Math.max(0.65, playbackRate));
+
+      let settled = false;
+      const cleanup = () => {
+        audio.onended = null;
+        audio.onerror = null;
+        clearTimeout(timeout);
+        if (isObjectUrl) this.revokeActiveObjectUrl();
+      };
+
+      const timeout = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve();
+      }, 9000);
+
+      audio.onended = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve();
+      };
+
+      audio.onerror = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error('Audio TTS load/playback error'));
+      };
+
+      audio.play().catch((err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      });
+    });
   }
 
   private speakWithWebSpeech(text: string, lang: string, rate: number): Promise<void> {
@@ -228,47 +357,6 @@ export class MovieDubbingEngine {
     });
   }
 
-  private async speakWithOpenAiTts(text: string, rate: number): Promise<void> {
-    const res = await fetch('https://api.openai.com/v1/audio/speech', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${this.openAiApiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        model: 'tts-1',
-        voice: this.settings.openAiVoice || 'nova',
-        input: text,
-        speed: Math.min(2.0, Math.max(0.5, rate)),
-        response_format: 'mp3',
-      }),
-    });
-    if (!res.ok) throw new Error(`OpenAI TTS HTTP ${res.status}`);
-
-    const blob = await res.blob();
-    const url = URL.createObjectURL(blob);
-    this.cleanupActiveAudio();
-    this.activeAudioUrl = url;
-
-    await new Promise<void>((resolve, reject) => {
-      const audio = new Audio(url);
-      audio.volume = this.settings.dubVolume;
-      this.activeAudio = audio;
-      audio.onended = () => {
-        this.cleanupActiveAudio();
-        resolve();
-      };
-      audio.onerror = () => {
-        this.cleanupActiveAudio();
-        reject(new Error('OpenAI TTS playback error'));
-      };
-      audio.play().catch((e) => {
-        this.cleanupActiveAudio();
-        reject(e);
-      });
-    });
-  }
-
   private pickBestVoice(lang: string): SpeechSynthesisVoice | null {
     const voices = this.getAvailableVoices();
     if (!voices.length) return null;
@@ -313,18 +401,22 @@ export class MovieDubbingEngine {
         // Ignore
       }
     }
-    this.cleanupActiveAudio();
+    if (this.reusableAudio) {
+      try {
+        this.reusableAudio.pause();
+        this.reusableAudio.onended = null;
+        this.reusableAudio.onerror = null;
+      } catch {
+        // Ignore
+      }
+    }
+    this.revokeActiveObjectUrl();
   }
 
-  private cleanupActiveAudio(): void {
-    if (this.activeAudio) {
-      this.activeAudio.pause();
-      this.activeAudio.src = '';
-      this.activeAudio = null;
-    }
-    if (this.activeAudioUrl) {
-      URL.revokeObjectURL(this.activeAudioUrl);
-      this.activeAudioUrl = null;
+  private revokeActiveObjectUrl(): void {
+    if (this.activeObjectUrl) {
+      URL.revokeObjectURL(this.activeObjectUrl);
+      this.activeObjectUrl = null;
     }
   }
 
