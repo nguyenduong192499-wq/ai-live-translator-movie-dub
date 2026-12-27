@@ -97,12 +97,12 @@ export class MovieTranslator {
         translated = await this.translateViaOpenAiCompatible(
           'https://api.groq.com/openai/v1/chat/completions',
           req.credentials.groqApiKey.trim(),
-          'llama-3.3-70b-versatile',
+          'llama-3.1-8b-instant',
           clean,
           req,
           tone
         );
-        engineLabel = 'Groq Llama 3.3';
+        engineLabel = 'Groq Llama 3.1 Instant';
       } else if (req.provider === 'openai' && req.credentials.openaiApiKey.trim()) {
         translated = await this.translateViaOpenAiCompatible(
           'https://api.openai.com/v1/chat/completions',

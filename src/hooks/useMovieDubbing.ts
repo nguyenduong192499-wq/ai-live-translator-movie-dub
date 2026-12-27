@@ -373,7 +373,10 @@ export function useMovieDubbing(credentials: ProviderCredentials) {
           onStatusHint: (hint) => {
             if (hint) {
               setStatus((prev) => ({ ...prev, error: hint }));
-              pipRendererRef.current?.update({ translated: hint });
+              // Only display inside PiP canvas if it's an iOS Web Speech background block
+              if (hint.includes('Web Speech')) {
+                pipRendererRef.current?.update({ translated: hint });
+              }
             } else {
               setStatus((prev) => ({ ...prev, error: null }));
             }

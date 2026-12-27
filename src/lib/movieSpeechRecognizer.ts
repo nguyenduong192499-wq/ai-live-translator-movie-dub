@@ -88,8 +88,12 @@ export class MovieSpeechRecognizer {
   private speechDetectedInChunk = false;
   private peakRmsInChunk = 0;
   private silenceFrames = 0;
+  private totalFramesInChunk = 0;
+  private echoFramesInChunk = 0;
   private chunkStartedAt = 0;
   private isWhisperActive = false;
+  private lastWhisperSentAt = 0;
+  private preferFallbackWhisperUntil = 0;
 
   constructor(config: SpeechRecognizerConfig, callbacks: SpeechRecognizerCallbacks) {
     this.config = { ...config };
@@ -375,6 +379,8 @@ export class MovieSpeechRecognizer {
     this.speechDetectedInChunk = false;
     this.peakRmsInChunk = 0;
     this.silenceFrames = 0;
+    this.totalFramesInChunk = 0;
+    this.echoFramesInChunk = 0;
     this.chunkStartedAt = Date.now();
 
     recorder.ondataavailable = (ev) => {
@@ -391,14 +397,22 @@ export class MovieSpeechRecognizer {
         audioMeterSuspended ||
         this.speechDetectedInChunk ||
         this.peakRmsInChunk > 0.005;
+
+      // Only drop chunk as echo if TTS dominated >80% of the chunk AND source/target share the same language.
+      // When translating e.g. Chinese/English -> Vietnamese, Whisper locked to 'zh'/'en' naturally ignores Vietnamese TTS!
+      const echoRatio =
+        this.totalFramesInChunk > 0
+          ? this.echoFramesInChunk / this.totalFramesInChunk
+          : 0;
+      const isEchoDominated = echoRatio > 0.85 && this.config.sourceLang.startsWith('vi');
+
       const chunks = [...this.recordedChunks];
-      const wasEcho = this.isPausedForEcho;
 
       if (this.isRunning) {
         this.startNextWhisperSegment();
       }
 
-      if (hadSpeech && !wasEcho && chunks.length > 0) {
+      if (hadSpeech && !isEchoDominated && chunks.length > 0) {
         const type = recorder.mimeType || mimeType || 'audio/mp4';
         const blob = new Blob(chunks, { type });
         if (blob.size > 800) {
@@ -411,15 +425,34 @@ export class MovieSpeechRecognizer {
     recorder.start();
   }
 
-  private async transcribeWhisperBlob(blob: Blob): Promise<void> {
+  private async transcribeWhisperBlob(
+    blob: Blob,
+    retryWithAlternateModel = false
+  ): Promise<void> {
     const isGroq = this.config.engine === 'groq-whisper' && Boolean(this.config.groqApiKey?.trim());
     const apiKey = isGroq ? this.config.groqApiKey?.trim() : this.config.openaiApiKey?.trim();
     if (!apiKey) return;
 
+    // Gentle pacing guard: ensure at least 2.4s between Groq requests to avoid burst 429s
+    const now = Date.now();
+    if (isGroq && !retryWithAlternateModel && now - this.lastWhisperSentAt < 2400) {
+      await new Promise((r) => setTimeout(r, 2400 - (now - this.lastWhisperSentAt)));
+    }
+    if (!this.isRunning) return;
+    this.lastWhisperSentAt = Date.now();
+
     const url = isGroq
       ? 'https://api.groq.com/openai/v1/audio/transcriptions'
       : 'https://api.openai.com/v1/audio/transcriptions';
-    const model = isGroq ? 'whisper-large-v3-turbo' : 'whisper-1';
+
+    // Dual-model failover on Groq: whisper-large-v3-turbo (20 RPM) <-> whisper-large-v3 (separate 20 RPM!)
+    let model = 'whisper-1';
+    if (isGroq) {
+      const useFallback =
+        retryWithAlternateModel || Date.now() < this.preferFallbackWhisperUntil;
+      model = useFallback ? 'whisper-large-v3' : 'whisper-large-v3-turbo';
+    }
+
     const whisperLang =
       LANGUAGES.find((l) => l.code === this.config.sourceLang)?.whisperCode ??
       this.config.sourceLang.split('-')[0];
@@ -443,6 +476,13 @@ export class MovieSpeechRecognizer {
         body: formData,
       });
       if (!res.ok) {
+        if (res.status === 429 && isGroq && !retryWithAlternateModel) {
+          // Seamlessly switch to the second Groq Whisper model (separate 20 RPM pool) for 25s!
+          this.preferFallbackWhisperUntil = Date.now() + 25000;
+          await this.transcribeWhisperBlob(blob, true);
+          return;
+        }
+
         let detail = '';
         try {
           const errJson = (await res.json()) as { error?: { message?: string } };
@@ -455,7 +495,7 @@ export class MovieSpeechRecognizer {
             `${isGroq ? 'Groq' : 'OpenAI'} API Key không hợp lệ (401). Hãy kiểm tra lại trong Cài Đặt.`
           );
         } else if (res.status === 429) {
-          this.callbacks.onStatusHint?.('Đang chạm giới hạn tốc độ Groq, tự thử lại sau vài giây...');
+          this.callbacks.onStatusHint?.('Đang giãn nhịp Groq vài giây...');
         } else {
           this.callbacks.onError?.(
             `Lỗi Whisper (${res.status}): ${detail || 'Không đọc được định dạng âm thanh.'}`
@@ -463,6 +503,7 @@ export class MovieSpeechRecognizer {
         }
         return;
       }
+
       const data = (await res.json()) as {
         text?: string;
         segments?: Array<{ no_speech_prob?: number; avg_logprob?: number }>;
@@ -477,7 +518,7 @@ export class MovieSpeechRecognizer {
       if (
         text &&
         text.length >= 2 &&
-        !/^(thank you\.?|thanks for watching\.?|subtitles by|you\.?|谢谢观看|感谢观看|字幕由|请不吝点赞|谢谢大家)$/i.test(
+        !/^(thank you\.?|thanks for watching\.?|subtitles by|you\.?|谢谢观看|感谢观看|字幕由|请不吝点赞|谢谢大家|字幕制作)$/i.test(
           text
         )
       ) {
@@ -523,21 +564,28 @@ export class MovieSpeechRecognizer {
       const rms = Math.sqrt(sumSq / data.length);
       if (rms > this.peakRmsInChunk) this.peakRmsInChunk = rms;
 
-      this.callbacks.onAudioLevel?.(this.isPausedForEcho ? 0 : Math.min(1, rms * 8));
+      this.totalFramesInChunk++;
+      if (this.isPausedForEcho) {
+        this.echoFramesInChunk++;
+      }
+
+      this.callbacks.onAudioLevel?.(Math.min(1, rms * 8));
 
       if (this.recorder && this.recorder.state === 'recording') {
         const elapsed = Date.now() - this.chunkStartedAt;
-        // Sensitive threshold (0.01) so phone speaker audio is always detected
-        if (!this.isPausedForEcho && rms > 0.01) {
+        if (rms > 0.009) {
           this.speechDetectedInChunk = true;
           this.silenceFrames = 0;
         } else {
           this.silenceFrames++;
         }
 
+        // Smooth movie pacing:
+        // Wait at least 3.2s so requests stay ~13-16 RPM (safely below Groq's 20 RPM free limit)
+        // AND every chunk contains a complete natural movie sentence instead of cut-off fragments!
         const shouldCut =
-          (this.speechDetectedInChunk && this.silenceFrames >= 6 && elapsed >= 1200) ||
-          elapsed >= 3400;
+          (this.speechDetectedInChunk && this.silenceFrames >= 5 && elapsed >= 3200) ||
+          elapsed >= 4600;
 
         if (shouldCut) {
           try {

@@ -382,7 +382,7 @@ export class PipSubtitleRenderer {
       ctx.strokeStyle = 'rgba(0, 0, 0, 0.9)';
       ctx.lineJoin = 'round';
       ctx.strokeText(lines[i], CANVAS_WIDTH / 2, y);
-      ctx.fillStyle = isSpeaking ? '#fde047' : '#ffffff';
+      ctx.fillStyle = isSpeaking || original.trim() ? '#fde047' : '#ffffff';
       ctx.fillText(lines[i], CANVAS_WIDTH / 2, y);
     }
 
