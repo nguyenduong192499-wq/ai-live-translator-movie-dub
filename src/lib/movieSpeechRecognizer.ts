@@ -382,10 +382,6 @@ export class MovieSpeechRecognizer {
     };
 
     recorder.onstop = () => {
-      // CRITICAL FOR iOS BACKGROUND PiP:
-      // When Safari is in background behind YouTube, iOS often suspends AudioContext
-      // (causing RMS to read 0 even while MediaRecorder is actively recording mic audio!).
-      // Always bypass the local RMS gate when hidden or AudioContext isn't running.
       const audioMeterSuspended =
         (typeof document !== 'undefined' && document.visibilityState === 'hidden') ||
         !this.audioCtx ||
@@ -394,7 +390,7 @@ export class MovieSpeechRecognizer {
       const hadSpeech =
         audioMeterSuspended ||
         this.speechDetectedInChunk ||
-        this.peakRmsInChunk > 0.008;
+        this.peakRmsInChunk > 0.005;
       const chunks = [...this.recordedChunks];
       const wasEcho = this.isPausedForEcho;
 
@@ -405,13 +401,14 @@ export class MovieSpeechRecognizer {
       if (hadSpeech && !wasEcho && chunks.length > 0) {
         const type = recorder.mimeType || mimeType || 'audio/mp4';
         const blob = new Blob(chunks, { type });
-        if (blob.size > 1200) {
+        if (blob.size > 800) {
           void this.transcribeWhisperBlob(blob);
         }
       }
     };
 
-    recorder.start(250);
+    // Start WITHOUT timeslice so iOS Safari writes a single valid MP4 container with complete moov header!
+    recorder.start();
   }
 
   private async transcribeWhisperBlob(blob: Blob): Promise<void> {
@@ -427,7 +424,11 @@ export class MovieSpeechRecognizer {
       LANGUAGES.find((l) => l.code === this.config.sourceLang)?.whisperCode ??
       this.config.sourceLang.split('-')[0];
 
-    const ext = blob.type.includes('mp4') || blob.type.includes('m4a') ? 'mp4' : 'webm';
+    const ext = blob.type.includes('mp4') || blob.type.includes('m4a')
+      ? 'mp4'
+      : blob.type.includes('ogg')
+        ? 'ogg'
+        : 'webm';
     const formData = new FormData();
     formData.append('file', blob, `movie-clip.${ext}`);
     formData.append('model', model);
@@ -442,12 +443,23 @@ export class MovieSpeechRecognizer {
         body: formData,
       });
       if (!res.ok) {
+        let detail = '';
+        try {
+          const errJson = (await res.json()) as { error?: { message?: string } };
+          detail = errJson.error?.message ?? '';
+        } catch {
+          // Ignore
+        }
         if (res.status === 401) {
           this.callbacks.onError?.(
             `${isGroq ? 'Groq' : 'OpenAI'} API Key không hợp lệ (401). Hãy kiểm tra lại trong Cài Đặt.`
           );
         } else if (res.status === 429) {
-          this.callbacks.onStatusHint?.('Đang quá tải tốc độ API, tự thử lại câu tiếp theo...');
+          this.callbacks.onStatusHint?.('Đang chạm giới hạn tốc độ Groq, tự thử lại sau vài giây...');
+        } else {
+          this.callbacks.onError?.(
+            `Lỗi Whisper (${res.status}): ${detail || 'Không đọc được định dạng âm thanh.'}`
+          );
         }
         return;
       }
@@ -456,9 +468,8 @@ export class MovieSpeechRecognizer {
         segments?: Array<{ no_speech_prob?: number; avg_logprob?: number }>;
       };
 
-      // Filter pure-silence hallucinations using Whisper's own no_speech_prob
       const segs = data.segments ?? [];
-      if (segs.length > 0 && segs.every((s) => (s.no_speech_prob ?? 0) > 0.78)) {
+      if (segs.length > 0 && segs.every((s) => (s.no_speech_prob ?? 0) > 0.82)) {
         return;
       }
 
@@ -474,8 +485,10 @@ export class MovieSpeechRecognizer {
         this.callbacks.onStatusHint?.(null);
         this.callbacks.onFinal(text);
       }
-    } catch {
-      // Ignore transient network drops
+    } catch (err) {
+      this.callbacks.onStatusHint?.(
+        `Lỗi mạng khi gửi âm thanh: ${err instanceof Error ? err.message : 'Kiểm tra kết nối'}`
+      );
     }
   }
 

@@ -1,4 +1,4 @@
-import { LANGUAGES, type MovieDubSettings } from '@/types/translator';
+import type { MovieDubSettings } from '@/types/translator';
 
 interface DubbingQueueItem {
   id: string;
@@ -11,23 +11,29 @@ export interface DubbingEngineCallbacks {
   onSpeakingChange?: (isSpeaking: boolean, currentText: string) => void;
   onQueueChange?: (queueLength: number) => void;
   onError?: (message: string) => void;
+  /** Custom ducking callback for YouTube YT.Player or Web Audio GainNode (works on iOS!) */
+  onDuckChange?: (ducked: boolean, targetVolume: number) => void;
 }
 
 const MAX_QUEUE_SIZE = 2;
 const STALE_LINE_MS = 6500;
 const ECHO_TAIL_COOLDOWN_MS = 350;
 
-// Tiny 44-byte silent WAV used to unlock HTMLAudioElement inside iOS user tap
-const SILENT_WAV_DATA_URI =
-  'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
-
+/**
+ * Movie Dubbing Engine engineered to NEVER pause playing <video> or YouTube iframes on iOS Safari!
+ *
+ * Why: On iOS, calling HTMLAudioElement.play() immediately sends a media interruption that pauses
+ * any active <video> or YouTube iframe. Therefore we NEVER play <audio> elements here:
+ * - Default voice: window.speechSynthesis (OS speech channel -> mixes cleanly with video!).
+ * - OpenAI TTS (optional): Web Audio API decodeAudioData + AudioBufferSourceNode (mixes cleanly!).
+ */
 export class MovieDubbingEngine {
   private queue: DubbingQueueItem[] = [];
   private isSpeaking = false;
   private lastSpokenNormalized = '';
   private lastSpokeEndedAt = 0;
-  private reusableAudio: HTMLAudioElement | null = null;
-  private activeObjectUrl: string | null = null;
+  private webAudioCtx: AudioContext | null = null;
+  private activeBufferSource: AudioBufferSourceNode | null = null;
   private tailTimer: ReturnType<typeof setTimeout> | null = null;
   private iosKeepAliveTimer: ReturnType<typeof setInterval> | null = null;
   private duckedVideo: HTMLVideoElement | null = null;
@@ -49,6 +55,10 @@ export class MovieDubbingEngine {
     }
   }
 
+  public setDuckCallback(cb?: (ducked: boolean, targetVolume: number) => void): void {
+    this.callbacks.onDuckChange = cb;
+  }
+
   public attachDuckingVideo(video: HTMLVideoElement | null): void {
     if (this.duckedVideo && this.duckedVideo !== video) {
       this.restoreVideoVolume();
@@ -60,26 +70,11 @@ export class MovieDubbingEngine {
   }
 
   /**
-   * Unlocks BOTH HTMLAudioElement and speechSynthesis inside a direct user tap.
-   * Reusing the same unlocked HTMLAudioElement lets iOS Safari continue speaking
-   * Vietnamese dubbing in the background while PiP floats over YouTube!
+   * Unlocks speechSynthesis & Web Audio (NEVER HTMLAudioElement!) inside user tap
+   * so iOS Safari does NOT pause YouTube or local <video> elements.
    */
   public unlockOnUserGesture(): void {
     if (typeof window === 'undefined') return;
-
-    try {
-      if (!this.reusableAudio) {
-        const audio = new Audio();
-        audio.setAttribute('playsinline', '');
-        audio.setAttribute('webkit-playsinline', '');
-        this.reusableAudio = audio;
-      }
-      this.reusableAudio.src = SILENT_WAV_DATA_URI;
-      this.reusableAudio.volume = 0.01;
-      void this.reusableAudio.play().catch(() => undefined);
-    } catch {
-      // Ignore
-    }
 
     if ('speechSynthesis' in window) {
       try {
@@ -88,6 +83,22 @@ export class MovieDubbingEngine {
         primer.volume = 0;
         primer.rate = 10;
         window.speechSynthesis.speak(primer);
+      } catch {
+        // Ignore
+      }
+    }
+
+    if (this.settings.useOpenAiTts && this.openAiApiKey) {
+      try {
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        if (AudioCtx && !this.webAudioCtx) {
+          this.webAudioCtx = new AudioCtx();
+        }
+        if (this.webAudioCtx?.state === 'suspended') {
+          void this.webAudioCtx.resume().catch(() => undefined);
+        }
       } catch {
         // Ignore
       }
@@ -176,15 +187,7 @@ export class MovieDubbingEngine {
 
     try {
       if (this.settings.useOpenAiTts && this.openAiApiKey) {
-        await this.speakWithOpenAiTts(next.text, rate);
-      } else if (!this.settings.voiceURI && next.text.length <= 180) {
-        // Primary: background-safe natural HTMLAudio TTS (works in iOS PiP background!)
-        // Falls back instantly to device speechSynthesis if offline or blocked.
-        try {
-          await this.speakWithFreeAudioTts(next.text, next.lang, rate);
-        } catch {
-          await this.speakWithWebSpeech(next.text, next.lang, rate);
-        }
+        await this.speakWithOpenAiWebAudio(next.text, rate);
       } else {
         await this.speakWithWebSpeech(next.text, next.lang, rate);
       }
@@ -217,20 +220,11 @@ export class MovieDubbingEngine {
     return Math.min(1.65, Math.max(0.75, Number(rate.toFixed(2))));
   }
 
-  private speakWithFreeAudioTts(
-    text: string,
-    lang: string,
-    rate: number
-  ): Promise<void> {
-    const tl =
-      LANGUAGES.find((l) => l.code === lang)?.gtCode ?? lang.split('-')[0];
-    const url = `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=${encodeURIComponent(
-      tl
-    )}&q=${encodeURIComponent(text)}`;
-    return this.playAudioUrl(url, rate, false);
-  }
-
-  private async speakWithOpenAiTts(text: string, rate: number): Promise<void> {
+  /**
+   * Plays OpenAI TTS through Web Audio API (AudioBufferSourceNode) instead of HTMLAudioElement
+   * so iOS Safari mixes it cleanly without pausing the playing movie!
+   */
+  private async speakWithOpenAiWebAudio(text: string, rate: number): Promise<void> {
     const res = await fetch('https://api.openai.com/v1/audio/speech', {
       method: 'POST',
       headers: {
@@ -247,68 +241,35 @@ export class MovieDubbingEngine {
     });
     if (!res.ok) throw new Error(`OpenAI TTS HTTP ${res.status}`);
 
-    const blob = await res.blob();
-    const url = URL.createObjectURL(blob);
-    await this.playAudioUrl(url, 1.0, true);
-  }
+    const arrayBuffer = await res.arrayBuffer();
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    if (!this.webAudioCtx) {
+      this.webAudioCtx = new AudioCtx();
+    }
+    if (this.webAudioCtx.state === 'suspended') {
+      await this.webAudioCtx.resume();
+    }
 
-  private playAudioUrl(
-    url: string,
-    playbackRate: number,
-    isObjectUrl: boolean
-  ): Promise<void> {
-    return new Promise<void>((resolve, reject) => {
-      if (!this.reusableAudio) {
-        const a = new Audio();
-        a.setAttribute('playsinline', '');
-        a.setAttribute('webkit-playsinline', '');
-        this.reusableAudio = a;
+    const audioBuffer = await this.webAudioCtx.decodeAudioData(arrayBuffer.slice(0));
+    await new Promise<void>((resolve) => {
+      if (!this.webAudioCtx) {
+        resolve();
+        return;
       }
-
-      this.revokeActiveObjectUrl();
-      if (isObjectUrl) this.activeObjectUrl = url;
-
-      const audio = this.reusableAudio;
-      audio.pause();
-      audio.src = url;
-      audio.volume = this.settings.dubVolume;
-      audio.playbackRate = Math.min(2.0, Math.max(0.65, playbackRate));
-
-      let settled = false;
-      const cleanup = () => {
-        audio.onended = null;
-        audio.onerror = null;
-        clearTimeout(timeout);
-        if (isObjectUrl) this.revokeActiveObjectUrl();
-      };
-
-      const timeout = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        resolve();
-      }, 9000);
-
-      audio.onended = () => {
-        if (settled) return;
-        settled = true;
-        cleanup();
+      const source = this.webAudioCtx.createBufferSource();
+      const gain = this.webAudioCtx.createGain();
+      gain.gain.value = this.settings.dubVolume;
+      source.buffer = audioBuffer;
+      source.connect(gain);
+      gain.connect(this.webAudioCtx.destination);
+      this.activeBufferSource = source;
+      source.onended = () => {
+        if (this.activeBufferSource === source) this.activeBufferSource = null;
         resolve();
       };
-
-      audio.onerror = () => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(new Error('Audio TTS load/playback error'));
-      };
-
-      audio.play().catch((err) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(err);
-      });
+      source.start(0);
     });
   }
 
@@ -381,16 +342,30 @@ export class MovieDubbingEngine {
   }
 
   private duckVideoVolume(): void {
-    if (!this.duckedVideo) return;
-    if (this.duckedVideo.volume > this.settings.duckingVolume + 0.05) {
-      this.originalVideoVolume = this.duckedVideo.volume;
+    const target = Math.max(0.05, Math.min(1, this.settings.duckingVolume));
+    this.callbacks.onDuckChange?.(true, target);
+    if (this.duckedVideo) {
+      if (this.duckedVideo.volume > target + 0.05) {
+        this.originalVideoVolume = this.duckedVideo.volume;
+      }
+      try {
+        this.duckedVideo.volume = target;
+      } catch {
+        // iOS video.volume is read-only; handled by onDuckChange GainNode
+      }
     }
-    this.duckedVideo.volume = Math.max(0.05, Math.min(1, this.settings.duckingVolume));
   }
 
   private restoreVideoVolume(): void {
-    if (!this.duckedVideo) return;
-    this.duckedVideo.volume = Math.max(0.1, Math.min(1, this.originalVideoVolume));
+    const restored = Math.max(0.1, Math.min(1, this.originalVideoVolume));
+    this.callbacks.onDuckChange?.(false, 1.0);
+    if (this.duckedVideo) {
+      try {
+        this.duckedVideo.volume = restored;
+      } catch {
+        // Ignore on iOS
+      }
+    }
   }
 
   private stopCurrentPlaybackOnly(): void {
@@ -401,22 +376,13 @@ export class MovieDubbingEngine {
         // Ignore
       }
     }
-    if (this.reusableAudio) {
+    if (this.activeBufferSource) {
       try {
-        this.reusableAudio.pause();
-        this.reusableAudio.onended = null;
-        this.reusableAudio.onerror = null;
+        this.activeBufferSource.stop();
       } catch {
         // Ignore
       }
-    }
-    this.revokeActiveObjectUrl();
-  }
-
-  private revokeActiveObjectUrl(): void {
-    if (this.activeObjectUrl) {
-      URL.revokeObjectURL(this.activeObjectUrl);
-      this.activeObjectUrl = null;
+      this.activeBufferSource = null;
     }
   }
 

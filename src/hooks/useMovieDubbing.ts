@@ -489,6 +489,13 @@ export function useMovieDubbing(credentials: ProviderCredentials) {
     dubbingEngineRef.current?.attachDuckingVideo(video);
   }, []);
 
+  const setDuckCallback = useCallback(
+    (cb?: (ducked: boolean, targetVolume: number) => void) => {
+      dubbingEngineRef.current?.setDuckCallback(cb);
+    },
+    []
+  );
+
   const clearHistory = useCallback(() => {
     setHistory([]);
     setCurrentCue(null);
@@ -516,6 +523,7 @@ export function useMovieDubbing(credentials: ProviderCredentials) {
     togglePip,
     replayCue,
     attachLocalVideoForDucking,
+    setDuckCallback,
     clearHistory,
   };
 }

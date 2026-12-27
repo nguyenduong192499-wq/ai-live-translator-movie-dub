@@ -25,7 +25,11 @@ const RENDER_INTERVAL_MS = 100;
 
 /**
  * Renders live bilingual movie subtitles onto a Canvas and streams it into a
- * <video> element for Picture-in-Picture on Android Chrome & iOS Safari.
+ * <video> element ONLY when the user activates Picture-in-Picture.
+ *
+ * IMPORTANT FOR iOS SAFARI:
+ * Never attach srcObject / silentAudioTrack / autoplay while PiP is inactive,
+ * otherwise the hidden <video> steals iOS AVAudioSession and pauses YouTube / local video!
  */
 export class PipSubtitleRenderer {
   private canvas: HTMLCanvasElement;
@@ -38,7 +42,7 @@ export class PipSubtitleRenderer {
   private tick = 0;
 
   private payload: PipRenderPayload = {
-    translated: 'Nhấn "Bắt đầu & Nổi PiP" để dịch và lồng tiếng phim!',
+    translated: 'Sẵn sàng dịch & lồng tiếng phim!',
     original: '',
     showOriginal: true,
     isListening: false,
@@ -85,9 +89,9 @@ export class PipSubtitleRenderer {
 
     video.muted = true;
     video.playsInline = true;
+    video.autoplay = false;
     video.setAttribute('playsinline', '');
     video.setAttribute('webkit-playsinline', '');
-    video.autoplay = true;
 
     const supportsStandardPip =
       typeof document !== 'undefined' &&
@@ -103,8 +107,7 @@ export class PipSubtitleRenderer {
     video.addEventListener('leavepictureinpicture', this.handleLeavePip);
     video.addEventListener('webkitpresentationmodechanged', this.handleWebKitModeChange);
 
-    this.ensureStreamAttached();
-
+    // Do NOT attach MediaStream or play here — wait until openPip() so iOS never pauses other videos!
     this.emitState({
       supported: supportsStandardPip || supportsWebKitPip,
       active: false,
@@ -156,15 +159,17 @@ export class PipSubtitleRenderer {
         return true;
       }
 
+      this.releasePipStream();
       this.emitState({
         supported: false,
         active: false,
         mode: 'none',
         error:
-          'Trình duyệt này chưa hỗ trợ PiP. Hãy mở bằng Chrome (Android) hoặc Safari (iPhone), hoặc dùng chế độ Chia đôi màn hình.',
+          'Trình duyệt này chưa hỗ trợ PiP. Hãy dùng chế độ Link YouTube ngay trong app hoặc Chia đôi màn hình.',
       });
       return false;
     } catch (err) {
+      this.releasePipStream();
       this.emitState({
         ...this.pipState,
         active: false,
@@ -187,6 +192,7 @@ export class PipSubtitleRenderer {
     } catch {
       // Ignore
     }
+    this.releasePipStream();
     this.emitState({ ...this.pipState, active: false, mode: 'none' });
   }
 
@@ -208,14 +214,7 @@ export class PipSubtitleRenderer {
   public destroy(): void {
     this.stopRenderLoop();
     this.detachVideoListeners();
-    if (this.stream) {
-      this.stream.getTracks().forEach((t) => t.stop());
-      this.stream = null;
-    }
-    if (this.silentAudioCtx) {
-      this.silentAudioCtx.close().catch(() => undefined);
-      this.silentAudioCtx = null;
-    }
+    this.releasePipStream();
     this.video = null;
     this.previewCanvas = null;
   }
@@ -231,6 +230,25 @@ export class PipSubtitleRenderer {
     }
     if (this.video.srcObject !== this.stream) {
       this.video.srcObject = this.stream;
+    }
+  }
+
+  private releasePipStream(): void {
+    if (this.video) {
+      try {
+        this.video.pause();
+        this.video.srcObject = null;
+      } catch {
+        // Ignore
+      }
+    }
+    if (this.stream) {
+      this.stream.getTracks().forEach((t) => t.stop());
+      this.stream = null;
+    }
+    if (this.silentAudioCtx) {
+      this.silentAudioCtx.close().catch(() => undefined);
+      this.silentAudioCtx = null;
     }
   }
 
@@ -302,14 +320,13 @@ export class PipSubtitleRenderer {
     ctx.textBaseline = 'middle';
     ctx.fillStyle = '#d4d4d8';
 
-    let statusText = 'PHỤ ĐỀ NỔI PiP';
+    let statusText = 'PHỤ ĐỀ TRỰC TIẾP';
     if (isSpeaking) statusText = 'ĐANG LỒNG TIẾNG • LIVE';
     else if (isTranslating) statusText = 'ĐANG DỊCH THOẠI...';
     else if (isListening) statusText = dubbingEnabled ? 'NGHE & LỒNG TIẾNG' : 'PHỤ ĐỀ TRỰC TIẾP';
 
     ctx.fillText(sourceLabel ? `${statusText} • ${sourceLabel}` : statusText, padX + 22, headerY);
 
-    // 5-bar waveform meter
     for (let i = 0; i < 5; i++) {
       const wave =
         isListening || isSpeaking
@@ -351,7 +368,7 @@ export class PipSubtitleRenderer {
 
     const displayText = translated.trim() || 'Đang lắng nghe thoại từ phim...';
     const lines = this.wrapText(displayText, maxTextWidth, showOriginal && original.trim() ? 3 : 4);
-    const bottomSafePadding = 46; // Keep subtitles clear of iOS PiP scrub bar
+    const bottomSafePadding = 46;
     const startY =
       subTopY +
       Math.max(
@@ -369,7 +386,6 @@ export class PipSubtitleRenderer {
       ctx.fillText(lines[i], CANVAS_WIDTH / 2, y);
     }
 
-    // Mirror onto visible preview canvas if mounted
     if (this.previewCanvas) {
       const pctx = this.previewCanvas.getContext('2d');
       if (pctx) {
@@ -409,12 +425,14 @@ export class PipSubtitleRenderer {
   };
 
   private handleLeavePip = (): void => {
+    this.releasePipStream();
     this.emitState({ ...this.pipState, active: false, mode: 'none' });
   };
 
   private handleWebKitModeChange = (): void => {
     const active = this.video?.webkitPresentationMode === 'picture-in-picture';
     if (active) this.startRenderLoop();
+    else this.releasePipStream();
     this.emitState({ ...this.pipState, active, mode: active ? 'webkit-pip' : 'none' });
   };
 

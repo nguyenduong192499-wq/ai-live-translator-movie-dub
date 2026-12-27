@@ -28,15 +28,42 @@ import {
   type ProviderCredentials,
 } from '@/types/translator';
 
-type VideoWithCaptureStream = HTMLVideoElement & {
-  captureStream?: () => MediaStream;
-  mozCaptureStream?: () => MediaStream;
-};
+interface YtPlayerLike {
+  playVideo: () => void;
+  pauseVideo: () => void;
+  setVolume: (vol: number) => void;
+  destroy: () => void;
+  loadVideoById?: (videoId: string) => void;
+}
+
+interface YtApiWindow extends Window {
+  YT?: {
+    Player: new (
+      el: HTMLElement,
+      opts: {
+        videoId: string;
+        width?: string;
+        height?: string;
+        playerVars?: Record<string, number | string>;
+        events?: {
+          onReady?: () => void;
+          onStateChange?: (ev: { data: number }) => void;
+        };
+      }
+    ) => YtPlayerLike;
+  };
+  onYouTubeIframeAPIReady?: () => void;
+}
+
+interface LocalVideoAudioGraph {
+  ctx: AudioContext;
+  gainNode: GainNode;
+  streamDest: MediaStreamAudioDestinationNode;
+}
 
 function extractYouTubeVideoId(raw: string): string | null {
   const text = raw.trim();
   if (!text) return null;
-  // Direct 11-char video ID
   if (/^[a-zA-Z0-9_-]{11}$/.test(text)) return text;
 
   const patterns = [
@@ -77,6 +104,7 @@ export function MovieDubTab({
     togglePip,
     replayCue,
     attachLocalVideoForDucking,
+    setDuckCallback,
     clearHistory,
   } = useMovieDubbing(credentials);
 
@@ -89,13 +117,100 @@ export function MovieDubTab({
   const [youtubeInput, setYoutubeInput] = useState('');
   const [youtubeVideoId, setYoutubeVideoId] = useState<string | null>(null);
   const [youtubeError, setYoutubeError] = useState<string | null>(null);
+
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
+  const localAudioGraphRef = useRef<WeakMap<HTMLVideoElement, LocalVideoAudioGraph>>(new WeakMap());
+
+  // YouTube IFrame Player API refs
+  const ytContainerRef = useRef<HTMLDivElement | null>(null);
+  const ytPlayerRef = useRef<YtPlayerLike | null>(null);
+  const ytAutoResumeUntilRef = useRef<number>(0);
 
   useEffect(() => {
     return () => {
       if (localVideoUrl) URL.revokeObjectURL(localVideoUrl);
     };
   }, [localVideoUrl]);
+
+  // Mount & manage YouTube IFrame Player API cleanly
+  useEffect(() => {
+    if (sourceMode !== 'youtube-in-app' || !youtubeVideoId || !ytContainerRef.current) {
+      return;
+    }
+
+    const win = window as YtApiWindow;
+    let cancelled = false;
+
+    const mountPlayer = () => {
+      if (cancelled || !ytContainerRef.current || !win.YT?.Player) return;
+      if (ytPlayerRef.current) {
+        try {
+          ytPlayerRef.current.destroy();
+        } catch {
+          // Ignore
+        }
+        ytPlayerRef.current = null;
+      }
+      ytContainerRef.current.innerHTML = '';
+      const target = document.createElement('div');
+      ytContainerRef.current.appendChild(target);
+
+      ytPlayerRef.current = new win.YT.Player(target, {
+        videoId: youtubeVideoId,
+        width: '100%',
+        height: '100%',
+        playerVars: {
+          playsinline: 1,
+          rel: 0,
+          modestbranding: 1,
+        },
+        events: {
+          onStateChange: (ev) => {
+            // YT.PlayerState.PAUSED === 2: if iOS paused YouTube right as mic started, auto-resume!
+            if (ev.data === 2 && Date.now() < ytAutoResumeUntilRef.current) {
+              setTimeout(() => {
+                try {
+                  ytPlayerRef.current?.playVideo();
+                } catch {
+                  // Ignore
+                }
+              }, 220);
+            }
+          },
+        },
+      });
+    };
+
+    if (win.YT?.Player) {
+      mountPlayer();
+    } else {
+      const existing = document.querySelector(
+        'script[src="https://www.youtube.com/iframe_api"]'
+      );
+      const prevCallback = win.onYouTubeIframeAPIReady;
+      win.onYouTubeIframeAPIReady = () => {
+        prevCallback?.();
+        mountPlayer();
+      };
+      if (!existing) {
+        const script = document.createElement('script');
+        script.src = 'https://www.youtube.com/iframe_api';
+        document.body.appendChild(script);
+      }
+    }
+
+    return () => {
+      cancelled = true;
+      if (ytPlayerRef.current) {
+        try {
+          ytPlayerRef.current.destroy();
+        } catch {
+          // Ignore
+        }
+        ytPlayerRef.current = null;
+      }
+    };
+  }, [sourceMode, youtubeVideoId]);
 
   const handleLoadYoutubeUrl = (rawValue: string) => {
     setYoutubeInput(rawValue);
@@ -132,7 +247,31 @@ export function MovieDubTab({
         }
       }
     } catch {
-      // User can paste manually into input
+      // Manual paste fallback
+    }
+  };
+
+  const handleStartYouTubeDubbing = async () => {
+    attachLocalVideoForDucking(null);
+    setDuckCallback((ducked, targetVol) => {
+      try {
+        ytPlayerRef.current?.setVolume(ducked ? Math.round(targetVol * 100) : 100);
+      } catch {
+        // Ignore
+      }
+    });
+
+    // CRITICAL iOS ORDER: Start mic/recognizer FIRST, then resume YouTube video!
+    ytAutoResumeUntilRef.current = Date.now() + 2600;
+    const started = await startDubbing({ openPipImmediately: false });
+    if (started && ytPlayerRef.current) {
+      setTimeout(() => {
+        try {
+          ytPlayerRef.current?.playVideo();
+        } catch {
+          // Ignore
+        }
+      }, 380);
     }
   };
 
@@ -144,36 +283,103 @@ export function MovieDubTab({
     setLocalVideoName(file.name);
   };
 
-  const handleStartLocalVideo = async () => {
-    const videoEl = localVideoRef.current as VideoWithCaptureStream | null;
-    if (!videoEl) return;
-    attachLocalVideoForDucking(videoEl);
-
-    let externalStream: MediaStream | null = null;
-    try {
-      await videoEl.play();
-      const cap = videoEl.captureStream || videoEl.mozCaptureStream;
-      if (typeof cap === 'function') {
-        const s = cap.call(videoEl);
-        if (s.getAudioTracks().length > 0) {
-          externalStream = new MediaStream(s.getAudioTracks());
-        }
+  /**
+   * Captures audio directly from the local <video> element via Web Audio API
+   * (AudioContext.createMediaElementSource + GainNode + MediaStreamDestination).
+   *
+   * Works on BOTH iPhone Safari AND Android Chrome:
+   * - ZERO microphone opened -> iOS NEVER pauses the video!
+   * - Real volume ducking via GainNode (since video.volume is read-only on iOS)!
+   * - Works cleanly with AirPods / Bluetooth headphones!
+   */
+  const getOrCreateLocalVideoAudioGraph = (
+    videoEl: HTMLVideoElement
+  ): LocalVideoAudioGraph | null => {
+    const existing = localAudioGraphRef.current.get(videoEl);
+    if (existing) {
+      if (existing.ctx.state === 'suspended') {
+        void existing.ctx.resume().catch(() => undefined);
       }
-    } catch {
-      externalStream = null;
+      return existing;
     }
 
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) return null;
+
+      const ctx = new AudioCtx();
+      const source = ctx.createMediaElementSource(videoEl);
+      const gainNode = ctx.createGain();
+      const streamDest = ctx.createMediaStreamDestination();
+
+      gainNode.gain.value = 1.0;
+      source.connect(gainNode);
+      gainNode.connect(ctx.destination); // User hears movie with real iOS ducking!
+      source.connect(streamDest);        // Clean unducked stream sent to Whisper!
+
+      const graph: LocalVideoAudioGraph = { ctx, gainNode, streamDest };
+      localAudioGraphRef.current.set(videoEl, graph);
+      return graph;
+    } catch {
+      return null;
+    }
+  };
+
+  const handleStartLocalVideo = async () => {
+    const videoEl = localVideoRef.current;
+    if (!videoEl) return;
+
+    attachLocalVideoForDucking(videoEl);
+    const hasWhisperKey = Boolean(
+      credentials.groqApiKey.trim() || credentials.openaiApiKey.trim()
+    );
+
+    let externalStream: MediaStream | null = null;
+    const graph = getOrCreateLocalVideoAudioGraph(videoEl);
+
+    if (graph) {
+      if (graph.ctx.state === 'suspended') {
+        await graph.ctx.resume().catch(() => undefined);
+      }
+      // Real iOS-compatible ducking via Web Audio GainNode
+      setDuckCallback((ducked, targetVol) => {
+        try {
+          graph.gainNode.gain.setTargetAtTime(
+            ducked ? targetVol : 1.0,
+            graph.ctx.currentTime,
+            0.08
+          );
+        } catch {
+          graph.gainNode.gain.value = ducked ? targetVol : 1.0;
+        }
+      });
+
+      if (hasWhisperKey) {
+        externalStream = graph.streamDest.stream;
+      }
+    } else {
+      setDuckCallback(undefined);
+    }
+
+    // Start recognizer FIRST (if mic needed), then play video so iOS doesn't pause it!
     await startDubbing({ openPipImmediately: false, externalStream });
+
+    try {
+      await videoEl.play();
+    } catch {
+      // User can tap play directly on video controls if autoplay blocked
+    }
   };
 
   return (
     <div className="space-y-4">
-      {/* Hidden PiP video stream source */}
+      {/* Hidden PiP video stream source (NO autoPlay so it never steals iOS audio session!) */}
       <video
         ref={pipVideoRef}
         muted
         playsInline
-        autoPlay
         aria-hidden="true"
         className="fixed -left-[9999px] top-0 h-[140px] w-[430px] opacity-0 pointer-events-none"
       />
@@ -184,6 +390,7 @@ export function MovieDubTab({
           type="button"
           onClick={() => {
             stopDubbing();
+            setDuckCallback(undefined);
             setSourceMode('youtube-in-app');
           }}
           className={`flex items-center justify-center gap-1 rounded-xl py-2.5 text-[11px] font-bold transition ${
@@ -199,6 +406,7 @@ export function MovieDubTab({
           type="button"
           onClick={() => {
             stopDubbing();
+            setDuckCallback(undefined);
             setSourceMode('screen-overlay');
           }}
           className={`flex items-center justify-center gap-1 rounded-xl py-2.5 text-[11px] font-bold transition ${
@@ -214,6 +422,7 @@ export function MovieDubTab({
           type="button"
           onClick={() => {
             stopDubbing();
+            setDuckCallback(undefined);
             setSourceMode('local-video');
           }}
           className={`flex items-center justify-center gap-1 rounded-xl py-2.5 text-[11px] font-bold transition ${
@@ -266,12 +475,12 @@ export function MovieDubTab({
         </div>
       </div>
 
-      {/* MODE 1: Watch & Dub YouTube Directly In-App (Zero app switching, ultra-smooth on iPhone!) */}
+      {/* MODE 1: Watch & Dub YouTube Directly In-App (YouTube Player API) */}
       {sourceMode === 'youtube-in-app' && (
         <div className="space-y-2.5 rounded-2xl border border-zinc-800 bg-zinc-900/70 p-3">
           <div className="flex items-center justify-between text-xs">
             <span className="font-bold text-amber-300">
-              Xem YouTube ngay trong app (Mượt nhất trên iPhone)
+              Xem YouTube ngay trong app (Tự phát tiếp &amp; tự hạ tiếng gốc)
             </span>
           </div>
           <div className="flex gap-2">
@@ -295,25 +504,21 @@ export function MovieDubTab({
             <p className="text-[11px] text-amber-300">{youtubeError}</p>
           )}
           {youtubeVideoId ? (
-            <div className="relative aspect-video w-full overflow-hidden rounded-xl bg-black border border-zinc-800">
-              <iframe
-                src={`https://www.youtube-nocookie.com/embed/${youtubeVideoId}?playsinline=1&rel=0&modestbranding=1`}
-                title="YouTube Movie Player"
-                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                allowFullScreen
-                className="h-full w-full"
-              />
-            </div>
+            <div
+              ref={ytContainerRef}
+              className="relative aspect-video w-full overflow-hidden rounded-xl bg-black border border-zinc-800 [&>iframe]:h-full [&>iframe]:w-full"
+            />
           ) : (
             <p className="text-[11px] text-zinc-400 leading-relaxed">
               Trên YouTube bấm <strong>Chia sẻ → Sao chép liên kết</strong> rồi bấm{' '}
-              <strong className="text-white">Dán</strong> ở trên. Phim sẽ phát ngay tại đây kèm phụ đề &amp; lồng tiếng bên dưới — không cần chuyển app, không bị giật lag!
+              <strong className="text-white">Dán</strong> ở trên. Sau đó bấm nút{' '}
+              <strong className="text-amber-300">Bắt đầu Dịch &amp; Lồng Tiếng</strong> trước rồi bấm Play trên phim (video sẽ chạy mượt không bị đứng!).
             </p>
           )}
         </div>
       )}
 
-      {/* MODE 3: Local Video Ducking Mode */}
+      {/* MODE 3: Local Video Ducking Mode (Direct Web Audio capture — ZERO mic freeze on iPhone!) */}
       {sourceMode === 'local-video' && (
         <div className="space-y-3 rounded-2xl border border-zinc-800 bg-zinc-900/60 p-3">
           {!localVideoUrl ? (
@@ -321,7 +526,7 @@ export function MovieDubTab({
               <Upload className="h-7 w-7 text-amber-400" />
               <div className="text-sm font-bold">Chọn file phim trên điện thoại</div>
               <p className="text-xs text-zinc-400">
-                Hỗ trợ MP4, WebM, MOV. Tự động giảm tiếng phim gốc khi giọng lồng tiếng Việt đọc!
+                Hỗ trợ MP4, WebM, MOV. Thu âm trực tiếp từ file phim (không cần Micro khi có Groq Key) &amp; tự hạ tiếng gốc trên cả iPhone!
               </p>
               <input
                 type="file"
@@ -370,7 +575,7 @@ export function MovieDubTab({
         </div>
       )}
 
-      {/* Live PiP Subtitle Canvas Preview */}
+      {/* Live Subtitle Canvas Preview */}
       <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-3 shadow-xl">
         <div className="mb-2.5 flex items-center justify-between">
           <div className="flex items-center gap-2">
@@ -391,7 +596,7 @@ export function MovieDubTab({
                   : status.isListening
                     ? status.echoMuted
                       ? 'Tạm ngắt mic chống vọng'
-                      : 'Đang nghe tiếng phim'
+                      : `Đang nghe phim (${Math.round(status.audioLevel * 100)}%)`
                     : 'Khung phụ đề trực tiếp'}
             </span>
           </div>
@@ -459,14 +664,11 @@ export function MovieDubTab({
           sourceMode === 'youtube-in-app' ? (
             <button
               type="button"
-              onClick={() => {
-                attachLocalVideoForDucking(null);
-                void startDubbing({ openPipImmediately: false });
-              }}
+              onClick={() => void handleStartYouTubeDubbing()}
               className="flex w-full items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-amber-400 to-orange-500 px-4 py-3.5 text-sm font-extrabold text-black shadow-lg shadow-amber-500/20 active:scale-[0.98]"
             >
               <Mic className="h-5 w-5" />
-              <span>Bắt đầu Dịch &amp; Lồng Tiếng Tại Chỗ</span>
+              <span>Bắt đầu Dịch &amp; Lồng Tiếng YouTube</span>
             </button>
           ) : sourceMode === 'screen-overlay' ? (
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -474,6 +676,7 @@ export function MovieDubTab({
                 type="button"
                 onClick={() => {
                   attachLocalVideoForDucking(null);
+                  setDuckCallback(undefined);
                   void startDubbing({ openPipImmediately: false });
                 }}
                 className="flex items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-amber-400 to-orange-500 px-4 py-3.5 text-sm font-extrabold text-black shadow-lg shadow-amber-500/20 active:scale-[0.98]"
@@ -485,6 +688,7 @@ export function MovieDubTab({
                 type="button"
                 onClick={() => {
                   attachLocalVideoForDucking(null);
+                  setDuckCallback(undefined);
                   void startDubbing({ openPipImmediately: true });
                 }}
                 className="flex items-center justify-center gap-2 rounded-2xl bg-blue-600 px-4 py-3.5 text-sm font-bold text-white shadow-lg shadow-blue-600/20 active:scale-[0.98]"
@@ -606,8 +810,8 @@ export function MovieDubTab({
                 }
                 className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-2.5 py-2 text-xs text-white"
               >
-                <option value="web-speech">Web Speech (Miễn phí, tức thì)</option>
-                <option value="groq-whisper">Groq Whisper (Chuẩn phim có nhạc nền)</option>
+                <option value="web-speech">Web Speech (Miễn phí)</option>
+                <option value="groq-whisper">Groq Whisper (Bắt buộc để vừa phát phim vừa nghe trên iPhone!)</option>
                 <option value="openai-whisper">OpenAI Whisper</option>
               </select>
             </div>
@@ -643,7 +847,7 @@ export function MovieDubTab({
               onChange={(e) => updateSettings({ voiceURI: e.target.value })}
               className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-2.5 py-2 text-xs text-white"
             >
-              <option value="">Tự động chọn giọng Việt tự nhiên (Chạy nền OK)</option>
+              <option value="">Tự động chọn giọng Việt hay nhất</option>
               {voices.map((v) => (
                 <option key={v.voiceURI} value={v.voiceURI}>
                   {v.name} ({v.lang})
@@ -728,7 +932,7 @@ export function MovieDubTab({
             </label>
             {credentials.openaiApiKey && (
               <label className="flex items-center justify-between">
-                <span>Dùng giọng AI OpenAI TTS (tự nhiên hơn)</span>
+                <span>Dùng giọng AI OpenAI TTS (Web Audio không dừng phim)</span>
                 <input
                   type="checkbox"
                   checked={settings.useOpenAiTts}
@@ -747,10 +951,10 @@ export function MovieDubTab({
       {!credentials.groqApiKey ? (
         <div className="space-y-2.5 rounded-2xl border border-amber-500/35 bg-amber-500/10 p-3.5 text-xs">
           <div className="font-bold text-amber-300">
-            ⚡ Dán Groq Key 1 lần (Nghe phim có nhạc nền &amp; chạy nền cực chuẩn)
+            ⚡ Dán Groq Key 1 lần để vừa phát video vừa dịch trên iPhone
           </div>
           <p className="text-zinc-300 leading-relaxed">
-            Lấy miễn phí tại{' '}
+            Trên iPhone, Web Speech sẽ tự dừng loa khi video phát. Dán Groq Key miễn phí tại{' '}
             <a
               href="https://console.groq.com/keys"
               target="_blank"
@@ -759,8 +963,7 @@ export function MovieDubTab({
             >
               console.groq.com/keys
             </a>{' '}
-            rồi bấm <strong>Dán</strong> — app lưu cố định trong máy bạn và tự bật{' '}
-            <strong>Groq Whisper</strong> thu trọn tiếng loa YouTube!
+            để bật <strong>Groq Whisper</strong> — video chạy liên tục không bị đứng!
           </p>
           {onSaveGroqKey && (
             <div className="flex gap-1.5">
@@ -775,7 +978,6 @@ export function MovieDubTab({
                 type="button"
                 onClick={() => void handlePasteGroqKey()}
                 className="shrink-0 rounded-xl border border-amber-500/40 bg-zinc-900 px-2.5 py-2 text-xs font-bold text-amber-300"
-                title="Dán nhanh từ bộ nhớ tạm"
               >
                 📋 Dán
               </button>
@@ -796,7 +998,7 @@ export function MovieDubTab({
       ) : (
         <div className="flex items-center justify-between rounded-2xl border border-emerald-500/35 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-300">
           <span className="font-semibold">
-            ✓ Đã lưu Groq Whisper — sẵn sàng dịch phim siêu chuẩn!
+            ✓ Đã bật Groq Whisper (Chống đứng video trên iPhone sẵn sàng!)
           </span>
         </div>
       )}
@@ -805,17 +1007,14 @@ export function MovieDubTab({
       <div className="space-y-1.5 rounded-2xl border border-zinc-800/80 bg-zinc-900/40 p-3.5 text-xs text-zinc-400">
         <div className="flex items-center gap-1.5 font-bold text-zinc-200">
           <Smartphone className="h-4 w-4 text-amber-400" />
-          <span>2 cách xem phim mượt nhất trên iPhone (Không bị giật lag)</span>
+          <span>Thứ tự bấm chuẩn để iPhone không bị dừng video</span>
         </div>
         <p>
-          • <strong className="text-zinc-200">Cách 1 (Khuyên dùng):</strong> Chọn thẻ{' '}
-          <span className="text-amber-300 font-semibold">Link YouTube</span> → dán link phim xem ngay
-          trong app → bấm <strong>Bắt đầu Dịch &amp; Lồng Tiếng</strong>. Không cần chuyển app!
+          1. Dán <strong>Groq Key</strong> ở khung vàng (làm 1 lần duy nhất).
         </p>
         <p>
-          • <strong className="text-zinc-200">Cách 2 (Để YouTube nổi PiP):</strong> Mở phim trên
-          YouTube → vuốt lên để YouTube nổi góc màn hình → mở app này lên và bấm{' '}
-          <span className="text-amber-300 font-semibold">Nghe tại chỗ</span> (tránh bật 2 PiP cùng lúc).
+          2. Dán link YouTube (hoặc chọn <strong>File phim</strong>) → bấm{' '}
+          <strong className="text-amber-300">Bắt đầu Dịch &amp; Lồng Tiếng</strong> (máy mở luồng thu trước rồi tự phát video để iOS không dừng!).
         </p>
       </div>
 
