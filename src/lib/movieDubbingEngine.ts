@@ -78,11 +78,14 @@ export class MovieDubbingEngine {
 
     if ('speechSynthesis' in window) {
       try {
-        window.speechSynthesis.cancel();
-        const primer = new SpeechSynthesisUtterance(' ');
-        primer.volume = 0;
-        primer.rate = 10;
-        window.speechSynthesis.speak(primer);
+        const synth = window.speechSynthesis;
+        if (synth.paused) synth.resume();
+        if (!synth.speaking) {
+          const primer = new SpeechSynthesisUtterance('.');
+          primer.volume = 0.01;
+          primer.rate = 2.0;
+          synth.speak(primer);
+        }
       } catch {
         // Ignore
       }
@@ -280,41 +283,57 @@ export class MovieDubbingEngine {
         return;
       }
       const synth = window.speechSynthesis;
-      synth.cancel();
 
-      const utter = new SpeechSynthesisUtterance(text);
-      utter.lang = lang;
-      utter.rate = rate;
-      utter.pitch = this.settings.speechPitch;
-      utter.volume = this.settings.dubVolume;
+      const startSpeaking = () => {
+        if (synth.paused) synth.resume();
 
-      const voice = this.pickBestVoice(lang);
-      if (voice) utter.voice = voice;
+        const utter = new SpeechSynthesisUtterance(text);
+        utter.lang = lang;
+        utter.rate = rate;
+        utter.pitch = this.settings.speechPitch;
+        utter.volume = this.settings.dubVolume;
 
-      let settled = false;
-      const done = () => {
-        if (settled) return;
-        settled = true;
+        const voice = this.pickBestVoice(lang);
+        if (voice) utter.voice = voice;
+
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          this.clearIosKeepAlive();
+          resolve();
+        };
+
+        const estMs = Math.max(
+          4500,
+          Math.ceil((text.length / 10) * 1000 * (1.2 / rate)) + 2500
+        );
+        const timer = setTimeout(done, estMs);
+
+        const wrappedDone = () => {
+          clearTimeout(timer);
+          done();
+        };
+        utter.onend = wrappedDone;
+        utter.onerror = wrappedDone;
+
         this.clearIosKeepAlive();
-        resolve();
+        this.iosKeepAliveTimer = setInterval(() => {
+          if (synth.paused) synth.resume();
+        }, 3000);
+
+        synth.speak(utter);
       };
 
-      const estMs = Math.max(4500, Math.ceil((text.length / 10) * 1000 * (1.2 / rate)) + 2500);
-      const timer = setTimeout(done, estMs);
-
-      const wrappedDone = () => {
-        clearTimeout(timer);
-        done();
-      };
-      utter.onend = wrappedDone;
-      utter.onerror = wrappedDone;
-
-      this.clearIosKeepAlive();
-      this.iosKeepAliveTimer = setInterval(() => {
-        if (synth.speaking && !synth.paused) synth.resume();
-      }, 4000);
-
-      synth.speak(utter);
+      // CRITICAL iOS SAFARI FIX:
+      // Calling synth.cancel() synchronously right before synth.speak() silently cancels
+      // the NEW utterance on iOS Safari! Only cancel if actively speaking, then wait 60ms.
+      if (synth.speaking || synth.pending) {
+        synth.cancel();
+        setTimeout(startSpeaking, 65);
+      } else {
+        startSpeaking();
+      }
     });
   }
 

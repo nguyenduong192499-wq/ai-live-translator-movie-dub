@@ -94,6 +94,8 @@ export class MovieSpeechRecognizer {
   private isWhisperActive = false;
   private lastWhisperSentAt = 0;
   private preferFallbackWhisperUntil = 0;
+  private groqCooldownUntil = 0;
+  private silentChunkStreak = 0;
 
   constructor(config: SpeechRecognizerConfig, callbacks: SpeechRecognizerCallbacks) {
     this.config = { ...config };
@@ -393,13 +395,13 @@ export class MovieSpeechRecognizer {
         !this.audioCtx ||
         this.audioCtx.state !== 'running';
 
+      // Require real audible dialogue (>0.014 RMS ~ 11% meter) in foreground so quiet 4% room hiss
+      // or headphone-only playback does NOT waste Groq Whisper hourly quota!
       const hadSpeech =
         audioMeterSuspended ||
         this.speechDetectedInChunk ||
-        this.peakRmsInChunk > 0.005;
+        this.peakRmsInChunk > 0.014;
 
-      // Only drop chunk as echo if TTS dominated >80% of the chunk AND source/target share the same language.
-      // When translating e.g. Chinese/English -> Vietnamese, Whisper locked to 'zh'/'en' naturally ignores Vietnamese TTS!
       const echoRatio =
         this.totalFramesInChunk > 0
           ? this.echoFramesInChunk / this.totalFramesInChunk
@@ -412,10 +414,22 @@ export class MovieSpeechRecognizer {
         this.startNextWhisperSegment();
       }
 
+      if (!hadSpeech && !audioMeterSuspended) {
+        this.silentChunkStreak++;
+        if (this.silentChunkStreak >= 2 && Date.now() >= this.groqCooldownUntil) {
+          this.callbacks.onStatusHint?.(
+            'Âm lượng thu quá nhỏ — hãy mở loa ngoài điện thoại lớn hơn (nếu đang đeo tai nghe, micro sẽ không nghe được tiếng phim trên cùng máy).'
+          );
+        }
+        return;
+      }
+
+      this.silentChunkStreak = 0;
+
       if (hadSpeech && !isEchoDominated && chunks.length > 0) {
         const type = recorder.mimeType || mimeType || 'audio/mp4';
         const blob = new Blob(chunks, { type });
-        if (blob.size > 800) {
+        if (blob.size > 1000) {
           void this.transcribeWhisperBlob(blob);
         }
       }
@@ -433,10 +447,18 @@ export class MovieSpeechRecognizer {
     const apiKey = isGroq ? this.config.groqApiKey?.trim() : this.config.openaiApiKey?.trim();
     if (!apiKey) return;
 
-    // Gentle pacing guard: ensure at least 2.4s between Groq requests to avoid burst 429s
+    // Respect active Groq 429 cooldown so we don't hammer the API while rate-limited
     const now = Date.now();
-    if (isGroq && !retryWithAlternateModel && now - this.lastWhisperSentAt < 2400) {
-      await new Promise((r) => setTimeout(r, 2400 - (now - this.lastWhisperSentAt)));
+    if (isGroq && now < this.groqCooldownUntil) {
+      const waitSec = Math.max(1, Math.ceil((this.groqCooldownUntil - now) / 1000));
+      this.callbacks.onStatusHint?.(
+        `Groq đang tạm giới hạn tốc độ — tự chạy lại sau ${waitSec} giây...`
+      );
+      return;
+    }
+
+    if (isGroq && !retryWithAlternateModel && now - this.lastWhisperSentAt < 3000) {
+      await new Promise((r) => setTimeout(r, 3000 - (now - this.lastWhisperSentAt)));
     }
     if (!this.isRunning) return;
     this.lastWhisperSentAt = Date.now();
@@ -445,7 +467,6 @@ export class MovieSpeechRecognizer {
       ? 'https://api.groq.com/openai/v1/audio/transcriptions'
       : 'https://api.openai.com/v1/audio/transcriptions';
 
-    // Dual-model failover on Groq: whisper-large-v3-turbo (20 RPM) <-> whisper-large-v3 (separate 20 RPM!)
     let model = 'whisper-1';
     if (isGroq) {
       const useFallback =
@@ -477,8 +498,7 @@ export class MovieSpeechRecognizer {
       });
       if (!res.ok) {
         if (res.status === 429 && isGroq && !retryWithAlternateModel) {
-          // Seamlessly switch to the second Groq Whisper model (separate 20 RPM pool) for 25s!
-          this.preferFallbackWhisperUntil = Date.now() + 25000;
+          this.preferFallbackWhisperUntil = Date.now() + 30000;
           await this.transcribeWhisperBlob(blob, true);
           return;
         }
@@ -495,7 +515,18 @@ export class MovieSpeechRecognizer {
             `${isGroq ? 'Groq' : 'OpenAI'} API Key không hợp lệ (401). Hãy kiểm tra lại trong Cài Đặt.`
           );
         } else if (res.status === 429) {
-          this.callbacks.onStatusHint?.('Đang giãn nhịp Groq vài giây...');
+          // Parse Retry-After header (seconds) or default to 15s backoff
+          const retryHeader = res.headers.get('retry-after');
+          const parsedSec = retryHeader ? parseInt(retryHeader, 10) : NaN;
+          const waitSec = Number.isFinite(parsedSec) && parsedSec > 0
+            ? Math.min(parsedSec, 180)
+            : 15;
+          this.groqCooldownUntil = Date.now() + waitSec * 1000;
+
+          const shortMsg = detail.includes('hour') || detail.includes('day')
+            ? `Key Groq đã chạm hạn mức giờ/ngày (${detail.slice(0, 90)}). Đợi ${waitSec}s hoặc đổi Key mới trong Cài Đặt.`
+            : `Groq tạm giới hạn tốc độ — tự chạy lại sau ${waitSec} giây...`;
+          this.callbacks.onStatusHint?.(shortMsg);
         } else {
           this.callbacks.onError?.(
             `Lỗi Whisper (${res.status}): ${detail || 'Không đọc được định dạng âm thanh.'}`
@@ -503,6 +534,8 @@ export class MovieSpeechRecognizer {
         }
         return;
       }
+
+      this.groqCooldownUntil = 0;
 
       const data = (await res.json()) as {
         text?: string;
@@ -573,19 +606,18 @@ export class MovieSpeechRecognizer {
 
       if (this.recorder && this.recorder.state === 'recording') {
         const elapsed = Date.now() - this.chunkStartedAt;
-        if (rms > 0.009) {
+        if (rms > 0.015) {
           this.speechDetectedInChunk = true;
           this.silenceFrames = 0;
         } else {
           this.silenceFrames++;
         }
 
-        // Smooth movie pacing:
-        // Wait at least 3.2s so requests stay ~13-16 RPM (safely below Groq's 20 RPM free limit)
-        // AND every chunk contains a complete natural movie sentence instead of cut-off fragments!
+        // Quota-friendly smooth pacing (4.2s - 6.2s):
+        // ~10-12 requests/min (uses half of Groq hourly audio quota & captures complete movie lines!)
         const shouldCut =
-          (this.speechDetectedInChunk && this.silenceFrames >= 5 && elapsed >= 3200) ||
-          elapsed >= 4600;
+          (this.speechDetectedInChunk && this.silenceFrames >= 6 && elapsed >= 4200) ||
+          elapsed >= 6200;
 
         if (shouldCut) {
           try {
