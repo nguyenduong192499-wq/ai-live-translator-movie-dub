@@ -374,6 +374,8 @@ export function useMovieDubbing(credentials: ProviderCredentials) {
             if (hint) {
               setStatus((prev) => ({ ...prev, error: hint }));
               pipRendererRef.current?.update({ translated: hint });
+            } else {
+              setStatus((prev) => ({ ...prev, error: null }));
             }
           },
           onListeningChange: (isListening) => {

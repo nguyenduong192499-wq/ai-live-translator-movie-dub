@@ -4,7 +4,7 @@ export type SttEngine = 'web-speech' | 'groq-whisper' | 'openai-whisper';
 
 export type AudioMode = 'speaker-echo-guard' | 'earphone-continuous';
 
-export type DubbingSourceMode = 'screen-overlay' | 'local-video';
+export type DubbingSourceMode = 'youtube-in-app' | 'screen-overlay' | 'local-video';
 
 export type AppTab = 'movie' | 'translate' | 'voice' | 'settings';
 

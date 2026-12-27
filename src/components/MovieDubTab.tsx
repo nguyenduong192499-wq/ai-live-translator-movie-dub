@@ -2,6 +2,7 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  ClipboardPaste,
   Film,
   Headphones,
   Maximize2,
@@ -18,6 +19,7 @@ import {
   Volume2,
   VolumeX,
   X,
+  Youtube,
 } from 'lucide-react';
 import { useMovieDubbing } from '@/hooks/useMovieDubbing';
 import {
@@ -30,6 +32,26 @@ type VideoWithCaptureStream = HTMLVideoElement & {
   captureStream?: () => MediaStream;
   mozCaptureStream?: () => MediaStream;
 };
+
+function extractYouTubeVideoId(raw: string): string | null {
+  const text = raw.trim();
+  if (!text) return null;
+  // Direct 11-char video ID
+  if (/^[a-zA-Z0-9_-]{11}$/.test(text)) return text;
+
+  const patterns = [
+    /(?:youtube\.com\/watch\?(?:[^&\s]+&)*v=)([a-zA-Z0-9_-]{11})/,
+    /(?:youtu\.be\/)([a-zA-Z0-9_-]{11})/,
+    /(?:youtube\.com\/shorts\/)([a-zA-Z0-9_-]{11})/,
+    /(?:youtube\.com\/embed\/)([a-zA-Z0-9_-]{11})/,
+    /(?:youtube\.com\/live\/)([a-zA-Z0-9_-]{11})/,
+  ];
+  for (const re of patterns) {
+    const m = text.match(re);
+    if (m?.[1]) return m[1];
+  }
+  return null;
+}
 
 export function MovieDubTab({
   credentials,
@@ -58,12 +80,15 @@ export function MovieDubTab({
     clearHistory,
   } = useMovieDubbing(credentials);
 
-  const [sourceMode, setSourceMode] = useState<DubbingSourceMode>('screen-overlay');
+  const [sourceMode, setSourceMode] = useState<DubbingSourceMode>('youtube-in-app');
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [cinemaFullscreen, setCinemaFullscreen] = useState(false);
   const [localVideoUrl, setLocalVideoUrl] = useState<string | null>(null);
   const [localVideoName, setLocalVideoName] = useState('');
   const [quickGroqInput, setQuickGroqInput] = useState('');
+  const [youtubeInput, setYoutubeInput] = useState('');
+  const [youtubeVideoId, setYoutubeVideoId] = useState<string | null>(null);
+  const [youtubeError, setYoutubeError] = useState<string | null>(null);
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
 
   useEffect(() => {
@@ -71,6 +96,45 @@ export function MovieDubTab({
       if (localVideoUrl) URL.revokeObjectURL(localVideoUrl);
     };
   }, [localVideoUrl]);
+
+  const handleLoadYoutubeUrl = (rawValue: string) => {
+    setYoutubeInput(rawValue);
+    const id = extractYouTubeVideoId(rawValue);
+    if (id) {
+      setYoutubeVideoId(id);
+      setYoutubeError(null);
+    } else if (rawValue.trim()) {
+      setYoutubeError('Chưa nhận diện được link YouTube. Hãy copy link từ nút Chia sẻ trên YouTube.');
+    } else {
+      setYoutubeError(null);
+    }
+  };
+
+  const handlePasteYoutube = async () => {
+    try {
+      const clip = await navigator.clipboard.readText();
+      if (clip) handleLoadYoutubeUrl(clip);
+    } catch {
+      setYoutubeError('Hãy chạm giữ vào ô bên cạnh rồi chọn "Dán" để dán link YouTube.');
+    }
+  };
+
+  const handlePasteGroqKey = async () => {
+    try {
+      const clip = await navigator.clipboard.readText();
+      if (clip && clip.trim()) {
+        const clean = clip.trim();
+        if (clean.startsWith('gsk_') && onSaveGroqKey) {
+          onSaveGroqKey(clean);
+          setQuickGroqInput('');
+        } else {
+          setQuickGroqInput(clean);
+        }
+      }
+    } catch {
+      // User can paste manually into input
+    }
+  };
 
   const handleSelectLocalVideo = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -114,22 +178,37 @@ export function MovieDubTab({
         className="fixed -left-[9999px] top-0 h-[140px] w-[430px] opacity-0 pointer-events-none"
       />
 
-      {/* Mode Switcher */}
-      <div className="grid grid-cols-2 gap-1.5 rounded-2xl border border-zinc-800 bg-zinc-950 p-1.5">
+      {/* 3-Mode Switcher */}
+      <div className="grid grid-cols-3 gap-1 rounded-2xl border border-zinc-800 bg-zinc-950 p-1">
+        <button
+          type="button"
+          onClick={() => {
+            stopDubbing();
+            setSourceMode('youtube-in-app');
+          }}
+          className={`flex items-center justify-center gap-1 rounded-xl py-2.5 text-[11px] font-bold transition ${
+            sourceMode === 'youtube-in-app'
+              ? 'bg-gradient-to-r from-amber-400 to-orange-500 text-black shadow'
+              : 'text-zinc-400 hover:text-zinc-200'
+          }`}
+        >
+          <Youtube className="h-3.5 w-3.5 shrink-0" />
+          <span>Link YouTube</span>
+        </button>
         <button
           type="button"
           onClick={() => {
             stopDubbing();
             setSourceMode('screen-overlay');
           }}
-          className={`flex items-center justify-center gap-1.5 rounded-xl py-2.5 text-xs font-bold transition ${
+          className={`flex items-center justify-center gap-1 rounded-xl py-2.5 text-[11px] font-bold transition ${
             sourceMode === 'screen-overlay'
               ? 'bg-gradient-to-r from-amber-400 to-orange-500 text-black shadow'
               : 'text-zinc-400 hover:text-zinc-200'
           }`}
         >
-          <PictureInPicture2 className="h-4 w-4" />
-          <span>Nổi PiP trên app phim</span>
+          <PictureInPicture2 className="h-3.5 w-3.5 shrink-0" />
+          <span>Nổi PiP</span>
         </button>
         <button
           type="button"
@@ -137,14 +216,14 @@ export function MovieDubTab({
             stopDubbing();
             setSourceMode('local-video');
           }}
-          className={`flex items-center justify-center gap-1.5 rounded-xl py-2.5 text-xs font-bold transition ${
+          className={`flex items-center justify-center gap-1 rounded-xl py-2.5 text-[11px] font-bold transition ${
             sourceMode === 'local-video'
               ? 'bg-gradient-to-r from-amber-400 to-orange-500 text-black shadow'
               : 'text-zinc-400 hover:text-zinc-200'
           }`}
         >
-          <Film className="h-4 w-4" />
-          <span>Thuyết minh file phim</span>
+          <Film className="h-3.5 w-3.5 shrink-0" />
+          <span>File phim</span>
         </button>
       </div>
 
@@ -187,7 +266,54 @@ export function MovieDubTab({
         </div>
       </div>
 
-      {/* Local Video Ducking Mode */}
+      {/* MODE 1: Watch & Dub YouTube Directly In-App (Zero app switching, ultra-smooth on iPhone!) */}
+      {sourceMode === 'youtube-in-app' && (
+        <div className="space-y-2.5 rounded-2xl border border-zinc-800 bg-zinc-900/70 p-3">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-bold text-amber-300">
+              Xem YouTube ngay trong app (Mượt nhất trên iPhone)
+            </span>
+          </div>
+          <div className="flex gap-2">
+            <input
+              type="text"
+              value={youtubeInput}
+              onChange={(e) => handleLoadYoutubeUrl(e.target.value)}
+              placeholder="Dán link YouTube (watch, youtu.be, shorts)..."
+              className="flex-1 rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-white placeholder-zinc-500 outline-none focus:border-amber-400"
+            />
+            <button
+              type="button"
+              onClick={() => void handlePasteYoutube()}
+              className="flex shrink-0 items-center gap-1 rounded-xl bg-zinc-800 px-3 py-2 text-xs font-bold text-white hover:bg-zinc-700"
+            >
+              <ClipboardPaste className="h-3.5 w-3.5" />
+              <span>Dán</span>
+            </button>
+          </div>
+          {youtubeError && (
+            <p className="text-[11px] text-amber-300">{youtubeError}</p>
+          )}
+          {youtubeVideoId ? (
+            <div className="relative aspect-video w-full overflow-hidden rounded-xl bg-black border border-zinc-800">
+              <iframe
+                src={`https://www.youtube-nocookie.com/embed/${youtubeVideoId}?playsinline=1&rel=0&modestbranding=1`}
+                title="YouTube Movie Player"
+                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                allowFullScreen
+                className="h-full w-full"
+              />
+            </div>
+          ) : (
+            <p className="text-[11px] text-zinc-400 leading-relaxed">
+              Trên YouTube bấm <strong>Chia sẻ → Sao chép liên kết</strong> rồi bấm{' '}
+              <strong className="text-white">Dán</strong> ở trên. Phim sẽ phát ngay tại đây kèm phụ đề &amp; lồng tiếng bên dưới — không cần chuyển app, không bị giật lag!
+            </p>
+          )}
+        </div>
+      )}
+
+      {/* MODE 3: Local Video Ducking Mode */}
       {sourceMode === 'local-video' && (
         <div className="space-y-3 rounded-2xl border border-zinc-800 bg-zinc-900/60 p-3">
           {!localVideoUrl ? (
@@ -266,7 +392,7 @@ export function MovieDubTab({
                     ? status.echoMuted
                       ? 'Tạm ngắt mic chống vọng'
                       : 'Đang nghe tiếng phim'
-                    : 'Xem trước khung nổi PiP'}
+                    : 'Khung phụ đề trực tiếp'}
             </span>
           </div>
 
@@ -330,29 +456,41 @@ export function MovieDubTab({
       {/* Main Action Buttons */}
       <div className="space-y-2">
         {!status.isListening ? (
-          sourceMode === 'screen-overlay' ? (
+          sourceMode === 'youtube-in-app' ? (
+            <button
+              type="button"
+              onClick={() => {
+                attachLocalVideoForDucking(null);
+                void startDubbing({ openPipImmediately: false });
+              }}
+              className="flex w-full items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-amber-400 to-orange-500 px-4 py-3.5 text-sm font-extrabold text-black shadow-lg shadow-amber-500/20 active:scale-[0.98]"
+            >
+              <Mic className="h-5 w-5" />
+              <span>Bắt đầu Dịch &amp; Lồng Tiếng Tại Chỗ</span>
+            </button>
+          ) : sourceMode === 'screen-overlay' ? (
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              <button
-                type="button"
-                onClick={() => {
-                  attachLocalVideoForDucking(null);
-                  void startDubbing({ openPipImmediately: true });
-                }}
-                className="flex items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-amber-400 to-orange-500 px-4 py-3.5 text-sm font-extrabold text-black shadow-lg shadow-amber-500/20 active:scale-[0.98]"
-              >
-                <PictureInPicture2 className="h-5 w-5" />
-                <span>Bắt đầu &amp; Nổi PiP</span>
-              </button>
               <button
                 type="button"
                 onClick={() => {
                   attachLocalVideoForDucking(null);
                   void startDubbing({ openPipImmediately: false });
                 }}
-                className="flex items-center justify-center gap-2 rounded-2xl bg-blue-600 px-4 py-3.5 text-sm font-bold text-white shadow-lg shadow-blue-600/20 active:scale-[0.98]"
+                className="flex items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-amber-400 to-orange-500 px-4 py-3.5 text-sm font-extrabold text-black shadow-lg shadow-amber-500/20 active:scale-[0.98]"
               >
                 <Mic className="h-5 w-5" />
-                <span>Nghe (Chia đôi màn hình)</span>
+                <span>Nghe tại chỗ (Để YouTube nổi PiP)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  attachLocalVideoForDucking(null);
+                  void startDubbing({ openPipImmediately: true });
+                }}
+                className="flex items-center justify-center gap-2 rounded-2xl bg-blue-600 px-4 py-3.5 text-sm font-bold text-white shadow-lg shadow-blue-600/20 active:scale-[0.98]"
+              >
+                <PictureInPicture2 className="h-5 w-5" />
+                <span>Bật Khung Phụ Đề Nổi PiP</span>
               </button>
             </div>
           ) : (
@@ -505,7 +643,7 @@ export function MovieDubTab({
               onChange={(e) => updateSettings({ voiceURI: e.target.value })}
               className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-2.5 py-2 text-xs text-white"
             >
-              <option value="">Tự động chọn giọng hay nhất</option>
+              <option value="">Tự động chọn giọng Việt tự nhiên (Chạy nền OK)</option>
               {voices.map((v) => (
                 <option key={v.voiceURI} value={v.voiceURI}>
                   {v.name} ({v.lang})
@@ -578,7 +716,7 @@ export function MovieDubTab({
               />
             </label>
             <label className="flex items-center justify-between">
-              <span>Hiện thêm dòng phụ đề gốc trong khung PiP</span>
+              <span>Hiện thêm dòng phụ đề gốc trong khung</span>
               <input
                 type="checkbox"
                 checked={settings.showOriginalInPip}
@@ -605,33 +743,42 @@ export function MovieDubTab({
         </div>
       )}
 
-      {/* iPhone Background YouTube Dubbing Quick Setup */}
+      {/* iPhone Groq Whisper 1-Tap Setup Card */}
       {!credentials.groqApiKey ? (
         <div className="space-y-2.5 rounded-2xl border border-amber-500/35 bg-amber-500/10 p-3.5 text-xs">
           <div className="font-bold text-amber-300">
-            ⚡ Bật dịch chạy nền đè lên YouTube trên iPhone (Miễn phí)
+            ⚡ Dán Groq Key 1 lần (Nghe phim có nhạc nền &amp; chạy nền cực chuẩn)
           </div>
           <p className="text-zinc-300 leading-relaxed">
-            iPhone chặn Web Speech khi thoát Safari sang app YouTube. Hãy lấy{' '}
+            Lấy miễn phí tại{' '}
             <a
               href="https://console.groq.com/keys"
               target="_blank"
               rel="noreferrer"
               className="font-bold text-amber-300 underline"
             >
-              Groq API Key miễn phí
+              console.groq.com/keys
             </a>{' '}
-            rồi dán vào đây — app sẽ tự bật <strong>Groq Whisper</strong> thu trọn tiếng loa YouTube chạy nền!
+            rồi bấm <strong>Dán</strong> — app lưu cố định trong máy bạn và tự bật{' '}
+            <strong>Groq Whisper</strong> thu trọn tiếng loa YouTube!
           </p>
           {onSaveGroqKey && (
-            <div className="flex gap-2">
+            <div className="flex gap-1.5">
               <input
                 type="password"
                 value={quickGroqInput}
                 onChange={(e) => setQuickGroqInput(e.target.value)}
                 placeholder="Dán gsk_... vào đây"
-                className="flex-1 rounded-xl border border-amber-500/40 bg-black/80 px-3 py-2 text-xs text-white placeholder-zinc-500 outline-none focus:border-amber-400"
+                className="min-w-0 flex-1 rounded-xl border border-amber-500/40 bg-black/80 px-3 py-2 text-xs text-white placeholder-zinc-500 outline-none focus:border-amber-400"
               />
+              <button
+                type="button"
+                onClick={() => void handlePasteGroqKey()}
+                className="shrink-0 rounded-xl border border-amber-500/40 bg-zinc-900 px-2.5 py-2 text-xs font-bold text-amber-300"
+                title="Dán nhanh từ bộ nhớ tạm"
+              >
+                📋 Dán
+              </button>
               <button
                 type="button"
                 disabled={!quickGroqInput.trim()}
@@ -639,9 +786,9 @@ export function MovieDubTab({
                   onSaveGroqKey(quickGroqInput.trim());
                   setQuickGroqInput('');
                 }}
-                className="shrink-0 rounded-xl bg-amber-400 px-3.5 py-2 text-xs font-extrabold text-black disabled:opacity-40"
+                className="shrink-0 rounded-xl bg-amber-400 px-3 py-2 text-xs font-extrabold text-black disabled:opacity-40"
               >
-                Bật ngay
+                Bật
               </button>
             </div>
           )}
@@ -649,7 +796,7 @@ export function MovieDubTab({
       ) : (
         <div className="flex items-center justify-between rounded-2xl border border-emerald-500/35 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-300">
           <span className="font-semibold">
-            ✓ Đã bật Groq Whisper (Chạy nền đè lên YouTube iPhone sẵn sàng!)
+            ✓ Đã lưu Groq Whisper — sẵn sàng dịch phim siêu chuẩn!
           </span>
         </div>
       )}
@@ -658,17 +805,17 @@ export function MovieDubTab({
       <div className="space-y-1.5 rounded-2xl border border-zinc-800/80 bg-zinc-900/40 p-3.5 text-xs text-zinc-400">
         <div className="flex items-center gap-1.5 font-bold text-zinc-200">
           <Smartphone className="h-4 w-4 text-amber-400" />
-          <span>Hướng dẫn nhanh trên Android &amp; iPhone</span>
+          <span>2 cách xem phim mượt nhất trên iPhone (Không bị giật lag)</span>
         </div>
         <p>
-          • <strong className="text-zinc-200">Xem trên app khác (YouTube / Netflix / TikTok):</strong>{' '}
-          Nhấn <span className="text-amber-300 font-semibold">Bắt đầu &amp; Nổi PiP</span> rồi
-          chuyển sang app xem phim — kéo khung phụ đề nổi xuống cuối màn hình.
+          • <strong className="text-zinc-200">Cách 1 (Khuyên dùng):</strong> Chọn thẻ{' '}
+          <span className="text-amber-300 font-semibold">Link YouTube</span> → dán link phim xem ngay
+          trong app → bấm <strong>Bắt đầu Dịch &amp; Lồng Tiếng</strong>. Không cần chuyển app!
         </p>
         <p>
-          • <strong className="text-zinc-200">Xem mượt không vọng tiếng:</strong> Đeo 1 bên tai nghe
-          Bluetooth và bấm chọn <span className="text-blue-300 font-semibold">Tai nghe</span> để máy
-          vừa nghe tiếng phim vừa đọc lồng tiếng liên tục!
+          • <strong className="text-zinc-200">Cách 2 (Để YouTube nổi PiP):</strong> Mở phim trên
+          YouTube → vuốt lên để YouTube nổi góc màn hình → mở app này lên và bấm{' '}
+          <span className="text-amber-300 font-semibold">Nghe tại chỗ</span> (tránh bật 2 PiP cùng lúc).
         </p>
       </div>
 
